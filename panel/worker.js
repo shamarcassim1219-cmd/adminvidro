@@ -51,8 +51,22 @@ function ensureSchema(DB) {
         DB.prepare("CREATE TABLE IF NOT EXISTS invite_codes (device TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)"),
         DB.prepare("CREATE TABLE IF NOT EXISTS referrals (id INTEGER PRIMARY KEY AUTOINCREMENT, inviter TEXT NOT NULL, invitee TEXT NOT NULL UNIQUE, invitee_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, license_key TEXT NOT NULL DEFAULT '')"),
         DB.prepare("CREATE INDEX IF NOT EXISTS idx_ref_inviter ON referrals(inviter, id)"),
-        DB.prepare("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, license_key TEXT NOT NULL DEFAULT '', device TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', contact TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open', reply TEXT NOT NULL DEFAULT '', replied_at INTEGER)"),
+        DB.prepare("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, license_key TEXT NOT NULL DEFAULT '', device TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', contact TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'queued', reply TEXT NOT NULL DEFAULT '', replied_at INTEGER, started_at INTEGER, closed_at INTEGER)"),
+        DB.prepare("CREATE TABLE IF NOT EXISTS lc_chats (id TEXT PRIMARY KEY, device TEXT NOT NULL, license_key TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'wait', started_at INTEGER, closed_at INTEGER, user_typing INTEGER NOT NULL DEFAULT 0, admin_typing INTEGER NOT NULL DEFAULT 0, admin_read INTEGER NOT NULL DEFAULT 0, user_read INTEGER NOT NULL DEFAULT 0, user_seen INTEGER NOT NULL DEFAULT 0)"),
+        DB.prepare("CREATE TABLE IF NOT EXISTS lc_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)"),
+        DB.prepare("CREATE INDEX IF NOT EXISTS idx_lc_msg_chat ON lc_messages(chat_id, id)"),
+        DB.prepare("CREATE INDEX IF NOT EXISTS idx_lc_chat_dev ON lc_chats(device, created_at)"),
       ]);
+      // tickets from the old version: add the new columns once; of the old 'open' tickets only the oldest stays open, the rest wait in the queue
+      const tcols = (await DB.prepare("PRAGMA table_info(tickets)").all()).results.map((r) => r.name);
+      if (!tcols.includes("started_at")) {
+        try {
+          await DB.prepare("ALTER TABLE tickets ADD COLUMN started_at INTEGER").run();
+          await DB.prepare("ALTER TABLE tickets ADD COLUMN closed_at INTEGER").run();
+          await DB.prepare("UPDATE tickets SET status = 'queued' WHERE status = 'open' AND id != COALESCE((SELECT id FROM tickets WHERE status = 'open' ORDER BY created_at, id LIMIT 1), '')").run();
+          await DB.prepare("UPDATE tickets SET started_at = created_at WHERE status = 'open'").run();
+        } catch { /* raced */ }
+      }
       const cols = (await DB.prepare("PRAGMA table_info(licenses)").all()).results.map((r) => r.name);
       if (!cols.includes("duration_min")) {
         try { await DB.prepare("ALTER TABLE licenses ADD COLUMN duration_min INTEGER").run(); } catch { /* raced */ }
@@ -206,7 +220,12 @@ async function activate(req, env) {
   return J({ ok: true, payload, sig: await sign(env, payload) });
 }
 
-// ---- support chat (app <-> admin) ----
+// ======================================================================================
+// SUPPORT = two SEPARATE flows
+//   1) TICKETS   /api/support/*   (lock screen help icon) - one ticket is handled at a time, the rest wait in a queue.
+//                When the open ticket is closed, the oldest queued ticket opens by itself. Customers see position + wait time.
+//   2) LIVE CHAT /api/chat/*      (Settings -> Live chat) - WhatsApp style, real time, own tables (lc_chats, lc_messages).
+// ======================================================================================
 const CATS = ["device", "key", "renew", "payment", "other"];
 const CAT_NAME = { device: "Changed or reset phone", key: "Key not working", renew: "Key expired or renew", payment: "Payment or buying a key", other: "Other" };
 const MAX_IMG = 400000; // base64 characters (~300 KB); the app shrinks photos before sending
@@ -214,6 +233,26 @@ const cleanImg = (v) => { v = String(v || ""); return v.length <= MAX_IMG && /^[
 
 async function readBody(req) { try { return await req.json(); } catch { return null; } }
 
+// settings kept in the settings table: tk_max = tickets handled at once, lc_max = live chats handled at once
+async function numSetting(DB, k, def, lo, hi) {
+  const r = await first(DB, "SELECT v FROM settings WHERE k = ?", k);
+  const n = parseInt(r && r.v, 10);
+  return n >= lo && n <= hi ? n : def;
+}
+const tkMax = (DB) => numSetting(DB, "tk_max", 1, 1, 20);
+const lcMax = (DB) => numSetting(DB, "lc_max", 3, 1, 30);
+async function setSetting(DB, k, v) {
+  await run(DB, "INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, String(v));
+}
+// average handling time (minutes) of the last 20 finished items; used for the "estimated wait"
+async function avgMin(DB, table, def) {
+  const r = await first(DB, "SELECT AVG(d) AS a, COUNT(*) AS n FROM (SELECT MIN(closed_at - started_at, 3600000) AS d FROM " + table +
+    " WHERE status = 'done' AND started_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at > started_at ORDER BY closed_at DESC LIMIT 20)");
+  if (!r || !r.n) return def;
+  return Math.min(60, Math.max(2, Math.round(r.a / 60000)));
+}
+
+// ---------------------------------- TICKETS ----------------------------------
 async function limitOk(DB, dev, image) {
   const since = Date.now() - DAY;
   const n = await first(DB, "SELECT COUNT(*) AS n FROM messages m JOIN tickets t ON t.id = m.ticket_id WHERE t.device = ? AND m.sender = 'user' AND m.created_at > ?", dev, since);
@@ -225,17 +264,54 @@ async function limitOk(DB, dev, image) {
   return true;
 }
 
-function telegram(env, ctx, cat, key, contact, text, hasImg) {
+function tgSend(env, ctx, body) {
   if (!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID && ctx && ctx.waitUntil)) return;
-  const body = "New Vidro support message\n" + CAT_NAME[cat] + "\nKey: " + (key || "-") + "\nContact: " + (contact || "-") +
-    (text ? "\n\n" + text : "") + (hasImg ? "\n[photo attached]" : "") + "\n\nOpen the admin panel to reply.";
   ctx.waitUntil(fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: body }),
   }).catch(() => {}));
 }
+function telegram(env, ctx, cat, key, contact, text, hasImg) {
+  tgSend(env, ctx, "New Vidro support ticket\n" + CAT_NAME[cat] + "\nKey: " + (key || "-") + "\nContact: " + (contact || "-") +
+    (text ? "\n\n" + text : "") + (hasImg ? "\n[photo attached]" : "") + "\n\nOpen the admin panel to reply.");
+}
 
-// first message of a new request (or one more message when the phone already has an open request)
+// the open ticket(s) are the ones being handled now; free slots are filled from the queue, oldest first
+async function promoteTickets(DB) {
+  const max = await tkMax(DB);
+  const a = await first(DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'");
+  const free = max - (a ? a.n : 0);
+  if (free <= 0) return;
+  const { results } = await DB.prepare("SELECT id FROM tickets WHERE status = 'queued' ORDER BY created_at, id LIMIT ?").bind(free).all();
+  const now = Date.now();
+  for (const t of results) {
+    await run(DB, "UPDATE tickets SET status = 'open', started_at = ? WHERE id = ? AND status = 'queued'", now, t.id);
+    await run(DB, "INSERT INTO messages (ticket_id, sender, text, created_at) VALUES (?, 'sys', 'It is your turn. Support is now with you.', ?)", t.id, now);
+  }
+}
+// closes a ticket (open or still waiting) and lets the next one in
+async function closeTicket(DB, id, text) {
+  const t = await first(DB, "SELECT status FROM tickets WHERE id = ?", id);
+  if (!t || t.status === "done") return false;
+  const now = Date.now();
+  await run(DB, "UPDATE tickets SET status = 'done', closed_at = ? WHERE id = ?", now, id);
+  await run(DB, "INSERT INTO messages (ticket_id, sender, text, created_at) VALUES (?, 'sys', ?, ?)", id, text, now);
+  await promoteTickets(DB);
+  return true;
+}
+// position in the queue and estimated wait (minutes) for one ticket row
+async function ticketQueue(DB, t) {
+  if (!t || t.status !== "queued") return { pos: 0, eta: 0, total: 0 };
+  const max = await tkMax(DB);
+  const ahead = await first(DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'queued' AND (created_at < ? OR (created_at = ? AND id < ?))", t.created_at, t.created_at, t.id);
+  const tot = await first(DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'queued'");
+  const pos = (ahead ? ahead.n : 0) + 1;
+  const avg = await avgMin(DB, "tickets", 10);
+  return { pos, eta: Math.max(1, Math.ceil(pos * avg / max)), total: tot ? tot.n : pos };
+}
+const OPEN_OR_QUEUED = "status IN ('open', 'queued')";
+
+// first message of a new ticket (or one more message when the phone already has one)
 async function support(req, env, ctx) {
   const DB = env.DB;
   const b = await readBody(req);
@@ -258,19 +334,28 @@ async function support(req, env, ctx) {
     err: String(i.err || "").slice(0, 160), req: String(i.req || "").slice(0, 12),
   });
   const now = Date.now();
-  let t = await first(DB, "SELECT * FROM tickets WHERE device = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1", dev);
+  let t = await first(DB, "SELECT * FROM tickets WHERE device = ? AND " + OPEN_OR_QUEUED + " ORDER BY created_at DESC LIMIT 1", dev);
+  if (t && t.status === "queued") {
+    // already waiting in the queue: nothing new to add, just report the place in line
+    const q = await ticketQueue(DB, t);
+    return J({ ok: true, id: t.id, status: "queued", queue_pos: q.pos, eta_min: q.eta });
+  }
+  const fresh = !t;
   if (!t) {
     const id = rand(6);
-    await run(DB, "INSERT INTO tickets (id, license_key, device, category, message, contact, info, created_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+    await run(DB, "INSERT INTO tickets (id, license_key, device, category, message, contact, info, created_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')",
       id, key, dev, cat, msg, contact, info, now);
     t = { id, category: cat, license_key: key, contact };
   }
   await run(DB, "INSERT INTO messages (ticket_id, sender, text, image, created_at) VALUES (?, 'user', ?, ?, ?)", t.id, msg, img, now);
-  telegram(env, ctx, t.category, t.license_key, t.contact, msg, !!img);
-  return J({ ok: true, id: t.id });
+  await promoteTickets(DB);
+  const cur = await first(DB, "SELECT * FROM tickets WHERE id = ?", t.id);
+  const q = await ticketQueue(DB, cur);
+  if (fresh) telegram(env, ctx, t.category, t.license_key, t.contact, msg, !!img);
+  return J({ ok: true, id: t.id, status: cur.status, queue_pos: q.pos, eta_min: q.eta });
 }
 
-// one more message in the open request
+// one more message in the ticket that is open now (a ticket that still waits cannot receive messages)
 async function supportMsg(req, env, ctx) {
   const DB = env.DB;
   const b = await readBody(req);
@@ -280,30 +365,31 @@ async function supportMsg(req, env, ctx) {
   const text = String(b.text || "").trim().slice(0, 1000);
   const img = cleanImg(b.image);
   if (!text && !img) return J({ ok: false, error: "Write a message first." });
-  const t = await first(DB, "SELECT * FROM tickets WHERE device = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1", dev);
+  const t = await first(DB, "SELECT * FROM tickets WHERE device = ? AND " + OPEN_OR_QUEUED + " ORDER BY created_at DESC LIMIT 1", dev);
   if (!t) return J({ ok: false, code: "closed", error: "This request is closed." });
+  if (t.status === "queued") return J({ ok: false, code: "queued", error: "Your request is still in the queue. You can write when it is your turn." });
   if (!(await limitOk(DB, dev, img))) return J({ ok: false, error: "Too many messages today. Please try again tomorrow." });
   await run(DB, "INSERT INTO messages (ticket_id, sender, text, image, created_at) VALUES (?, 'user', ?, ?, ?)", t.id, text, img, Date.now());
   telegram(env, ctx, t.category, t.license_key, t.contact, text, !!img);
   return J({ ok: true });
 }
 
-// the conversation of this phone's latest request
+// the conversation of this phone's latest ticket, with queue position + estimated wait while it waits
 async function supportThread(req, env) {
   const b = await readBody(req);
   const dev = String((b && b.device) || "").slice(0, 80);
   if (!dev) return J({ ok: false }, 400);
-  await ensureSchema(env.DB);
-  const t = await first(env.DB, "SELECT id, status, category, created_at FROM tickets WHERE device = ? ORDER BY created_at DESC LIMIT 1", dev);
+  const DB = env.DB;
+  await ensureSchema(DB);
+  let t = await first(DB, "SELECT id, status, category, created_at FROM tickets WHERE device = ? ORDER BY created_at DESC LIMIT 1", dev);
   if (!t) return J({ ok: true, ticket: null, messages: [] });
-  const { results } = await env.DB.prepare("SELECT id, sender, text, created_at, (image != '') AS img FROM messages WHERE ticket_id = ? ORDER BY id LIMIT 200").bind(t.id).all();
-  // live chat queue: open requests are served oldest first, one at a time
-  let queuePos = 0;
-  if (t.status === "open") {
-    const ahead = await first(env.DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'open' AND (created_at < ? OR (created_at = ? AND id < ?))", t.created_at, t.created_at, t.id);
-    queuePos = (ahead ? ahead.n : 0) + 1;
+  if (t.status === "queued") {
+    await promoteTickets(DB); // self-heal: a free slot is never left unused
+    t = await first(DB, "SELECT id, status, category, created_at FROM tickets WHERE id = ?", t.id);
   }
-  return J({ ok: true, queue_pos: queuePos, ticket: t, messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, t: m.created_at, img: !!m.img })) });
+  const { results } = await DB.prepare("SELECT id, sender, text, created_at, (image != '') AS img FROM messages WHERE ticket_id = ? ORDER BY id LIMIT 200").bind(t.id).all();
+  const q = await ticketQueue(DB, t);
+  return J({ ok: true, queue_pos: q.pos, queue_total: q.total, eta_min: q.eta, ticket: t, messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, t: m.created_at, img: !!m.img })) });
 }
 
 // one photo of this phone's own conversation (support photos shown inside the app)
@@ -317,20 +403,233 @@ async function supportImage(req, env) {
   return J({ ok: true, img: m ? m.image : "" });
 }
 
+// the customer closes (or cancels while waiting) his ticket; the next one in the queue opens
 async function supportClose(req, env) {
   const b = await readBody(req);
   const dev = String((b && b.device) || "").slice(0, 80);
   if (!dev) return J({ ok: false }, 400);
   await ensureSchema(env.DB);
-  const t = await first(env.DB, "SELECT id FROM tickets WHERE device = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1", dev);
-  if (t) {
-    await run(env.DB, "UPDATE tickets SET status = 'done' WHERE id = ?", t.id);
-    await run(env.DB, "INSERT INTO messages (ticket_id, sender, text, created_at) VALUES (?, 'sys', 'Closed by the customer', ?)", t.id, Date.now());
-  }
+  const t = await first(env.DB, "SELECT id FROM tickets WHERE device = ? AND " + OPEN_OR_QUEUED + " ORDER BY created_at DESC LIMIT 1", dev);
+  if (t) await closeTicket(env.DB, t.id, "Closed by the customer");
   return J({ ok: true });
 }
 
-// ---- support chats clear themselves: a request with no new message for 12 hours is deleted ----
+// ---------------------------------- LIVE CHAT (WhatsApp style) ----------------------------------
+// status: 'wait' = in the queue (no free agent slot yet), 'live' = being served, 'done' = closed
+const LC_MSG_DAY = 200, LC_IMG_DAY = 10;
+async function lcLimitOk(DB, dev, image) {
+  const since = Date.now() - DAY;
+  const n = await first(DB, "SELECT COUNT(*) AS n FROM lc_messages m JOIN lc_chats c ON c.id = m.chat_id WHERE c.device = ? AND m.sender = 'user' AND m.created_at > ?", dev, since);
+  if (n.n >= LC_MSG_DAY) return false;
+  if (image) {
+    const p = await first(DB, "SELECT COUNT(*) AS n FROM lc_messages m JOIN lc_chats c ON c.id = m.chat_id WHERE c.device = ? AND m.sender = 'user' AND m.image != '' AND m.created_at > ?", dev, since);
+    if (p.n >= LC_IMG_DAY) return false;
+  }
+  return true;
+}
+// the admin panel pings while it is open; customers see "online" when the last ping is under 45 s old
+let agentWrite = 0;
+async function agentPing(DB) {
+  const n = Date.now();
+  if (n - agentWrite < 15000) return;
+  agentWrite = n;
+  await setSetting(DB, "lc_agent_seen", n);
+}
+async function agentOnline(DB) {
+  const r = await first(DB, "SELECT v FROM settings WHERE k = 'lc_agent_seen'");
+  return !!r && Date.now() - (parseInt(r.v, 10) || 0) < 45000;
+}
+async function lcSys(DB, id, text, now) {
+  await run(DB, "INSERT INTO lc_messages (chat_id, sender, text, created_at) VALUES (?, 'sys', ?, ?)", id, text, now || Date.now());
+}
+async function lcPromote(DB) {
+  const max = await lcMax(DB);
+  const a = await first(DB, "SELECT COUNT(*) AS n FROM lc_chats WHERE status = 'live'");
+  const free = max - (a ? a.n : 0);
+  if (free <= 0) return;
+  const { results } = await DB.prepare("SELECT id FROM lc_chats WHERE status = 'wait' ORDER BY created_at, id LIMIT ?").bind(free).all();
+  const now = Date.now();
+  for (const c of results) {
+    await run(DB, "UPDATE lc_chats SET status = 'live', started_at = ? WHERE id = ? AND status = 'wait'", now, c.id);
+    await lcSys(DB, c.id, "You are connected to Vidro support", now);
+  }
+}
+async function lcClose(DB, id, text) {
+  const c = await first(DB, "SELECT status FROM lc_chats WHERE id = ?", id);
+  if (!c || c.status === "done") return false;
+  const now = Date.now();
+  await run(DB, "UPDATE lc_chats SET status = 'done', closed_at = ?, user_typing = 0, admin_typing = 0 WHERE id = ?", now, id);
+  await lcSys(DB, id, text, now);
+  await lcPromote(DB);
+  return true;
+}
+async function lcQueue(DB, c) {
+  if (!c || c.status !== "wait") return { pos: 0, eta: 0 };
+  const max = await lcMax(DB);
+  const ahead = await first(DB, "SELECT COUNT(*) AS n FROM lc_chats WHERE status = 'wait' AND (created_at < ? OR (created_at = ? AND id < ?))", c.created_at, c.created_at, c.id);
+  const pos = (ahead ? ahead.n : 0) + 1;
+  const avg = await avgMin(DB, "lc_chats", 8);
+  return { pos, eta: Math.max(1, Math.ceil(pos * avg / max)) };
+}
+const LC_ACTIVE = "status IN ('wait', 'live')";
+
+// the customer sends the first message: this opens the chat (queue or straight to an agent slot)
+async function chatStart(req, env, ctx) {
+  const DB = env.DB;
+  const b = await readBody(req);
+  const dev = String((b && b.device) || "").slice(0, 80);
+  if (!dev) return J({ ok: false, error: "Missing device" }, 400);
+  await ensureSchema(DB);
+  const text = String(b.text || "").trim().slice(0, 1000);
+  const img = cleanImg(b.image);
+  if (!text && !img) return J({ ok: false, error: "Write a message first." });
+  if (!(await lcLimitOk(DB, dev, img))) return J({ ok: false, error: "Too many messages today. Please try again tomorrow." });
+  const now = Date.now();
+  let c = await first(DB, "SELECT * FROM lc_chats WHERE device = ? AND " + LC_ACTIVE + " ORDER BY created_at DESC LIMIT 1", dev);
+  const fresh = !c;
+  if (!c) {
+    const i = (b.info && typeof b.info === "object") ? b.info : {};
+    const info = JSON.stringify({
+      model: String(i.model || "").slice(0, 60), android: String(i.android || "").slice(0, 10),
+      app: String(i.app || "").slice(0, 16), code: String(i.code || "").slice(0, 16), err: String(i.err || "").slice(0, 160),
+    });
+    const id = rand(6);
+    await run(DB, "INSERT INTO lc_chats (id, device, license_key, info, created_at, status) VALUES (?, ?, ?, ?, ?, 'wait')", id, dev, norm(b.key).slice(0, 40), info, now);
+    c = { id, created_at: now, status: "wait", license_key: norm(b.key).slice(0, 40) };
+  }
+  await run(DB, "INSERT INTO lc_messages (chat_id, sender, text, image, created_at) VALUES (?, 'user', ?, ?, ?)", c.id, text, img, now);
+  await lcPromote(DB);
+  if (fresh || !(await agentOnline(DB))) {
+    tgSend(env, ctx, "New Vidro LIVE CHAT" + (fresh ? "" : " message") + "\nKey: " + (c.license_key || "-") + (text ? "\n\n" + text : "") + (img ? "\n[photo attached]" : "") + "\n\nOpen the admin panel -> Live chat.");
+  }
+  return J({ ok: true, id: c.id });
+}
+
+// one more message in the active chat
+async function chatSend(req, env, ctx) {
+  const DB = env.DB;
+  const b = await readBody(req);
+  const dev = String((b && b.device) || "").slice(0, 80);
+  if (!dev) return J({ ok: false, error: "Bad request" }, 400);
+  await ensureSchema(DB);
+  const text = String(b.text || "").trim().slice(0, 1000);
+  const img = cleanImg(b.image);
+  if (!text && !img) return J({ ok: false, error: "Write a message first." });
+  const c = await first(DB, "SELECT * FROM lc_chats WHERE device = ? AND " + LC_ACTIVE + " ORDER BY created_at DESC LIMIT 1", dev);
+  if (!c) return J({ ok: false, code: "closed", error: "This chat has ended." });
+  if (!(await lcLimitOk(DB, dev, img))) return J({ ok: false, error: "Too many messages today. Please try again tomorrow." });
+  const now = Date.now();
+  await run(DB, "INSERT INTO lc_messages (chat_id, sender, text, image, created_at) VALUES (?, 'user', ?, ?, ?)", c.id, text, img, now);
+  await run(DB, "UPDATE lc_chats SET user_typing = 0, user_seen = ? WHERE id = ?", now, c.id);
+  if (!(await agentOnline(DB))) tgSend(env, ctx, "Vidro live chat message\nKey: " + (c.license_key || "-") + (text ? "\n\n" + text : "") + (img ? "\n[photo attached]" : ""));
+  return J({ ok: true });
+}
+
+// the app asks every ~2.5 s while the chat is open: new messages (id > since), queue place, agent online / typing, read ticks
+async function chatPoll(req, env) {
+  const DB = env.DB;
+  const b = await readBody(req);
+  const dev = String((b && b.device) || "").slice(0, 80);
+  if (!dev) return J({ ok: false }, 400);
+  await ensureSchema(DB);
+  const since = parseInt(b.since, 10) || 0;
+  const c = await first(DB, "SELECT * FROM lc_chats WHERE device = ? ORDER BY created_at DESC LIMIT 1", dev);
+  const online = await agentOnline(DB);
+  if (!c) return J({ ok: true, chat: null, agent_online: online, messages: [] });
+  const now = Date.now();
+  if (c.status !== "done") {
+    if (c.status === "wait") await lcPromote(DB); // self-heal: a free slot is never left unused
+    if (b.typing) await run(DB, "UPDATE lc_chats SET user_typing = ?, user_seen = ? WHERE id = ?", now, now, c.id);
+    else if (c.user_typing) await run(DB, "UPDATE lc_chats SET user_typing = 0, user_seen = ? WHERE id = ?", now, c.id);
+    else if (now - (c.user_seen || 0) > 20000) await run(DB, "UPDATE lc_chats SET user_seen = ? WHERE id = ?", now, c.id);
+  }
+  const cur = await first(DB, "SELECT * FROM lc_chats WHERE id = ?", c.id);
+  const sql = since > 0
+    ? "SELECT id, sender, text, created_at, (image != '') AS img FROM lc_messages WHERE chat_id = ? AND id > ? ORDER BY id LIMIT 300"
+    : "SELECT * FROM (SELECT id, sender, text, created_at, (image != '') AS img FROM lc_messages WHERE chat_id = ? AND id > ? ORDER BY id DESC LIMIT 200) ORDER BY id";
+  const { results } = await DB.prepare(sql).bind(c.id, since).all();
+  // the customer has the screen open, so everything the agent wrote is read
+  const am = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM lc_messages WHERE chat_id = ? AND sender = 'admin'", c.id);
+  if (am && am.n > (cur.user_read || 0)) await run(DB, "UPDATE lc_chats SET user_read = ? WHERE id = ?", am.n, c.id);
+  const q = await lcQueue(DB, cur);
+  return J({
+    ok: true, now, agent_online: online,
+    chat: { id: cur.id, status: cur.status, created_at: cur.created_at },
+    queue_pos: q.pos, eta_min: q.eta,
+    agent_typing: cur.status !== "done" && (cur.admin_typing || 0) > now - 5000,
+    admin_read: cur.admin_read || 0,
+    messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, t: m.created_at, img: !!m.img })),
+  });
+}
+
+async function chatClose(req, env) {
+  const b = await readBody(req);
+  const dev = String((b && b.device) || "").slice(0, 80);
+  if (!dev) return J({ ok: false }, 400);
+  await ensureSchema(env.DB);
+  const c = await first(env.DB, "SELECT id FROM lc_chats WHERE device = ? AND " + LC_ACTIVE + " ORDER BY created_at DESC LIMIT 1", dev);
+  if (c) await lcClose(env.DB, c.id, "Chat ended by the customer");
+  return J({ ok: true });
+}
+
+async function chatImage(req, env) {
+  const b = await readBody(req);
+  const dev = String((b && b.device) || "").slice(0, 80);
+  const id = parseInt(b && b.id, 10) || 0;
+  if (!dev || !id) return J({ ok: false }, 400);
+  await ensureSchema(env.DB);
+  const m = await first(env.DB, "SELECT m.image AS image FROM lc_messages m JOIN lc_chats c ON c.id = m.chat_id WHERE m.id = ? AND c.device = ?", id, dev);
+  return J({ ok: true, img: m ? m.image : "" });
+}
+
+// ---- admin side of the live chat + counters ----
+async function adminCounts(DB) {
+  await agentPing(DB);
+  const tw = await first(DB, "SELECT COUNT(*) AS n FROM tickets t WHERE t.status = 'open' AND (SELECT m.sender FROM messages m WHERE m.ticket_id = t.id AND m.sender != 'sys' ORDER BY m.id DESC LIMIT 1) = 'user'");
+  const tq = await first(DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'queued'");
+  const tl = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE sender = 'user'");
+  const cw = await first(DB, "SELECT COUNT(*) AS n FROM lc_chats WHERE status = 'wait'");
+  const cu = await first(DB, "SELECT COUNT(*) AS n FROM lc_chats c WHERE c.status IN ('wait', 'live') AND EXISTS (SELECT 1 FROM lc_messages m WHERE m.chat_id = c.id AND m.sender = 'user' AND m.id > c.admin_read)");
+  const cl = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM lc_messages WHERE sender = 'user'");
+  return { now: Date.now(), tk_open: tw.n, tk_queued: tq.n, tk_last: tl.n, lc_wait: cw.n, lc_unread: cu.n, lc_last: cl.n };
+}
+async function adminChatList(DB) {
+  await agentPing(DB);
+  await lcPromote(DB);
+  const { results } = await DB.prepare(
+    "SELECT c.id, c.device, c.license_key, c.info, c.created_at, c.status, c.started_at, c.closed_at, c.user_seen, c.admin_read, c.user_read, " +
+    "(SELECT text FROM lc_messages m WHERE m.chat_id = c.id AND m.sender != 'sys' ORDER BY m.id DESC LIMIT 1) AS last_text, " +
+    "(SELECT (image != '') FROM lc_messages m WHERE m.chat_id = c.id AND m.sender != 'sys' ORDER BY m.id DESC LIMIT 1) AS last_img, " +
+    "(SELECT sender FROM lc_messages m WHERE m.chat_id = c.id AND m.sender != 'sys' ORDER BY m.id DESC LIMIT 1) AS last_sender, " +
+    "COALESCE((SELECT created_at FROM lc_messages m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1), c.created_at) AS last_at, " +
+    "(SELECT COUNT(*) FROM lc_messages m WHERE m.chat_id = c.id AND m.sender = 'user' AND m.id > c.admin_read) AS unread " +
+    "FROM lc_chats c ORDER BY c.created_at DESC LIMIT 150").all();
+  return { now: Date.now(), chats: results, lc_max: await lcMax(DB), avg_min: await avgMin(DB, "lc_chats", 8), agent_online: true };
+}
+async function adminChat(DB, b) {
+  const id = String(b.id || "");
+  const c = await first(DB, "SELECT * FROM lc_chats WHERE id = ?", id);
+  if (!c) return J({ error: "Chat not found (it may have been cleared)" }, 404);
+  const since = parseInt(b.since, 10) || 0;
+  const sql = since > 0
+    ? "SELECT id, sender, text, created_at, (image != '') AS img FROM lc_messages WHERE chat_id = ? AND id > ? ORDER BY id LIMIT 300"
+    : "SELECT * FROM (SELECT id, sender, text, created_at, (image != '') AS img FROM lc_messages WHERE chat_id = ? AND id > ? ORDER BY id DESC LIMIT 300) ORDER BY id";
+  const { results } = await DB.prepare(sql).bind(id, since).all();
+  if (b.read) {
+    const um = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM lc_messages WHERE chat_id = ? AND sender = 'user'", id);
+    if (um && um.n > c.admin_read) { await run(DB, "UPDATE lc_chats SET admin_read = ? WHERE id = ?", um.n, id); c.admin_read = um.n; }
+  }
+  const now = Date.now();
+  return J({
+    now, chat: { id: c.id, device: c.device, license_key: c.license_key, info: c.info, created_at: c.created_at, status: c.status, started_at: c.started_at, closed_at: c.closed_at },
+    user_typing: c.status !== "done" && (c.user_typing || 0) > now - 5000,
+    user_online: c.status !== "done" && (c.user_seen || 0) > now - 25000,
+    user_read: c.user_read || 0, admin_read: c.admin_read || 0,
+    messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, created_at: m.created_at, img: !!m.img })),
+  });
+}
+
+// ---- tickets and chats clear themselves: no new message for 12 hours = deleted (a ticket / chat that still WAITS in the queue is kept) ----
 const SUPPORT_TTL = 12 * 3600000;
 let lastSweep = 0;
 async function sweepSupport(DB, force) {
@@ -338,8 +637,12 @@ async function sweepSupport(DB, force) {
   if (!force && now - lastSweep < 5 * MIN) return; // at most every 5 minutes per worker instance
   lastSweep = now;
   const cut = now - SUPPORT_TTL;
-  await run(DB, "DELETE FROM messages WHERE ticket_id IN (SELECT t.id FROM tickets t WHERE COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.ticket_id = t.id), t.created_at) < ?)", cut);
-  await run(DB, "DELETE FROM tickets WHERE COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.ticket_id = tickets.id), created_at) < ?", cut);
+  await run(DB, "DELETE FROM messages WHERE ticket_id IN (SELECT t.id FROM tickets t WHERE t.status != 'queued' AND COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.ticket_id = t.id), t.created_at) < ?)", cut);
+  await run(DB, "DELETE FROM tickets WHERE status != 'queued' AND COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.ticket_id = tickets.id), created_at) < ?", cut);
+  await run(DB, "DELETE FROM lc_messages WHERE chat_id IN (SELECT c.id FROM lc_chats c WHERE c.status != 'wait' AND COALESCE((SELECT MAX(m.created_at) FROM lc_messages m WHERE m.chat_id = c.id), c.created_at) < ?)", cut);
+  await run(DB, "DELETE FROM lc_chats WHERE status != 'wait' AND COALESCE((SELECT MAX(m.created_at) FROM lc_messages m WHERE m.chat_id = lc_chats.id), created_at) < ?", cut);
+  await promoteTickets(DB);
+  await lcPromote(DB);
 }
 
 // ---- FREE KEY: watch rewarded ads, get a key that works for 1 hour (free_minutes). When it has ended, the phone can watch ads again for the next one ----
@@ -522,12 +825,16 @@ async function admin(op, req, env) {
       const l = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE sender = 'user'");
       return J({ open: w.n, last: l.n });
     }
+    case "counts": return J(await adminCounts(DB));
     case "tickets": {
-      const { results } = await DB.prepare("SELECT * FROM tickets ORDER BY (status = 'open') DESC, created_at DESC LIMIT 100").all();
-      const ms = await DB.prepare("SELECT id, ticket_id, sender, text, created_at, (image != '') AS img FROM messages ORDER BY id DESC LIMIT 800").all();
+      await promoteTickets(DB);
+      const { results } = await DB.prepare("SELECT * FROM tickets ORDER BY (status = 'open') DESC, (status = 'queued') DESC, created_at DESC LIMIT 150").all();
+      const ms = await DB.prepare("SELECT id, ticket_id, sender, text, created_at, (image != '') AS img FROM messages ORDER BY id DESC LIMIT 1200").all();
       const w = await first(DB, "SELECT COUNT(*) AS n FROM tickets t WHERE t.status = 'open' AND (SELECT m.sender FROM messages m WHERE m.ticket_id = t.id AND m.sender != 'sys' ORDER BY m.id DESC LIMIT 1) = 'user'");
+      const q = await first(DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'queued'");
       const l = await first(DB, "SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE sender = 'user'");
-      return J({ now: Date.now(), open: w.n, last: l.n, tickets: results, messages: ms.results.reverse().map((m) => ({ id: m.id, ticket_id: m.ticket_id, sender: m.sender, text: m.text, created_at: m.created_at, img: !!m.img })) });
+      return J({ now: Date.now(), open: w.n, queued: q.n, last: l.n, tk_max: await tkMax(DB), avg_min: await avgMin(DB, "tickets", 10),
+        tickets: results, messages: ms.results.reverse().map((m) => ({ id: m.id, ticket_id: m.ticket_id, sender: m.sender, text: m.text, created_at: m.created_at, img: !!m.img })) });
     }
     case "mimg": {
       const m = await first(DB, "SELECT image FROM messages WHERE id = ?", parseInt(b.id, 10) || 0);
@@ -535,8 +842,13 @@ async function admin(op, req, env) {
     }
     case "tdone": {
       const id = String(b.id || "");
-      await run(DB, "UPDATE tickets SET status = ? WHERE id = ?", b.reopen ? "open" : "done", id);
-      await run(DB, "INSERT INTO messages (ticket_id, sender, text, created_at) VALUES (?, 'sys', ?, ?)", id, b.reopen ? "Reopened by support" : "Closed by support", Date.now());
+      if (b.reopen) {
+        // admin override: the ticket becomes the open one again (even if the slot is taken)
+        await run(DB, "UPDATE tickets SET status = 'open', started_at = ?, closed_at = NULL WHERE id = ?", Date.now(), id);
+        await run(DB, "INSERT INTO messages (ticket_id, sender, text, created_at) VALUES (?, 'sys', 'Reopened by support', ?)", id, Date.now());
+      } else {
+        await closeTicket(DB, id, "Closed by support"); // the next ticket in the queue opens by itself
+      }
       return done();
     }
     case "tsetkey": {
@@ -565,7 +877,7 @@ async function admin(op, req, env) {
       // wipes the messages (and photos) of one request but keeps the request; b.close = also close it
       const id = String(b.id || "");
       await run(DB, "DELETE FROM messages WHERE ticket_id = ?", id);
-      if (b.close) await run(DB, "UPDATE tickets SET status = 'done' WHERE id = ?", id);
+      if (b.close) { await run(DB, "UPDATE tickets SET status = 'done', closed_at = ? WHERE id = ? AND status != 'done'", Date.now(), id); await promoteTickets(DB); }
       return done();
     }
     case "tclear-closed":
@@ -576,7 +888,73 @@ async function admin(op, req, env) {
     case "tdelete":
       await run(DB, "DELETE FROM messages WHERE ticket_id = ?", String(b.id || ""));
       await run(DB, "DELETE FROM tickets WHERE id = ?", String(b.id || ""));
+      await promoteTickets(DB);
       return done();
+    case "settings": return J({ tk_max: await tkMax(DB), lc_max: await lcMax(DB) });
+    case "setsettings": {
+      if (b.tk_max != null) { const n = parseInt(b.tk_max, 10); if (!(n >= 1 && n <= 20)) return J({ error: "Tickets at once: 1 to 20" }, 400); await setSetting(DB, "tk_max", n); }
+      if (b.lc_max != null) { const n = parseInt(b.lc_max, 10); if (!(n >= 1 && n <= 30)) return J({ error: "Chats at once: 1 to 30" }, 400); await setSetting(DB, "lc_max", n); }
+      await promoteTickets(DB); await lcPromote(DB);
+      return J({ ok: true, tk_max: await tkMax(DB), lc_max: await lcMax(DB) });
+    }
+    // ---- live chat (admin) ----
+    case "clist": return J(await adminChatList(DB));
+    case "cchat": return await adminChat(DB, b);
+    case "cimg": {
+      const m = await first(DB, "SELECT image FROM lc_messages WHERE id = ?", parseInt(b.id, 10) || 0);
+      return J({ img: m ? m.image : "" });
+    }
+    case "csend": {
+      const id = String(b.id || "");
+      const c = await first(DB, "SELECT * FROM lc_chats WHERE id = ?", id);
+      if (!c) return J({ error: "Chat not found" }, 404);
+      if (c.status === "done") return J({ error: "This chat is closed. Reopen it first." }, 400);
+      const text = String(b.text || "").trim().slice(0, 1000);
+      const img = cleanImg(b.image);
+      if (!text && !img) return J({ error: "Write a message or add a photo first" }, 400);
+      const now = Date.now();
+      if (c.status === "wait") {
+        // answering a waiting customer connects him right now, even if all slots are taken
+        await run(DB, "UPDATE lc_chats SET status = 'live', started_at = ? WHERE id = ?", now, id);
+        await lcSys(DB, id, "You are connected to Vidro support", now);
+      }
+      await run(DB, "INSERT INTO lc_messages (chat_id, sender, text, image, created_at) VALUES (?, 'admin', ?, ?, ?)", id, text, img, Date.now());
+      await run(DB, "UPDATE lc_chats SET admin_typing = 0 WHERE id = ?", id);
+      return done();
+    }
+    case "ctyping": await run(DB, "UPDATE lc_chats SET admin_typing = ? WHERE id = ? AND status != 'done'", Date.now(), String(b.id || "")); return done();
+    case "cdone": {
+      const id = String(b.id || "");
+      if (b.reopen) {
+        await run(DB, "UPDATE lc_chats SET status = 'live', started_at = ?, closed_at = NULL WHERE id = ?", Date.now(), id);
+        await lcSys(DB, id, "Chat reopened by support");
+      } else {
+        await lcClose(DB, id, "Chat closed by support");
+      }
+      return done();
+    }
+    case "cclear": {
+      const id = String(b.id || "");
+      await run(DB, "DELETE FROM lc_messages WHERE chat_id = ?", id);
+      await run(DB, "UPDATE lc_chats SET admin_read = 0, user_read = 0 WHERE id = ?", id);
+      if (b.close) { await run(DB, "UPDATE lc_chats SET status = 'done', closed_at = ? WHERE id = ? AND status != 'done'", Date.now(), id); await lcPromote(DB); }
+      return done();
+    }
+    case "cclear-closed":
+      await run(DB, "DELETE FROM lc_messages WHERE chat_id IN (SELECT id FROM lc_chats WHERE status = 'done')");
+      await run(DB, "DELETE FROM lc_chats WHERE status = 'done'");
+      return done();
+    case "cdelete":
+      await run(DB, "DELETE FROM lc_messages WHERE chat_id = ?", String(b.id || ""));
+      await run(DB, "DELETE FROM lc_chats WHERE id = ?", String(b.id || ""));
+      await lcPromote(DB);
+      return done();
+    case "csetkey": {
+      const row = await first(DB, "SELECT license_key FROM licenses WHERE license_key = ?", key);
+      if (!row) return J({ error: "Key not found" }, 404);
+      await run(DB, "UPDATE lc_chats SET license_key = ? WHERE id = ?", key, String(b.id || ""));
+      return done();
+    }
     case "removedev": {
       const dv = String(b.device || "").trim().toLowerCase().slice(0, 80);
       await run(DB, "DELETE FROM devices WHERE license_key = ? AND device = ?", key, dv);
@@ -858,7 +1236,7 @@ export default {
         }
         return J({ code: parseInt(env.UPDATE_CODE || "0", 10) || 0, name: env.UPDATE_NAME || "", url: env.UPDATE_URL || "", notes: env.UPDATE_NOTES || "", force: env.UPDATE_FORCE === "1", min: parseInt(env.UPDATE_MIN_CODE || "0", 10) || 0 });
       }
-      if (p.startsWith("/api/support") || p.startsWith("/admin/api/")) {
+      if (p.startsWith("/api/support") || p.startsWith("/api/chat") || p.startsWith("/admin/api/")) {
         await ensureSchema(env.DB);
         await sweepSupport(env.DB, false);
       }
@@ -870,6 +1248,11 @@ export default {
       if (req.method === "POST" && p === "/api/support/thread") return await supportThread(req, env);
       if (req.method === "POST" && p === "/api/support/close") return await supportClose(req, env);
       if (req.method === "POST" && p === "/api/support/image") return await supportImage(req, env);
+      if (req.method === "POST" && p === "/api/chat/start") return await chatStart(req, env, ctx);
+      if (req.method === "POST" && p === "/api/chat/send") return await chatSend(req, env, ctx);
+      if (req.method === "POST" && p === "/api/chat/poll") return await chatPoll(req, env);
+      if (req.method === "POST" && p === "/api/chat/close") return await chatClose(req, env);
+      if (req.method === "POST" && p === "/api/chat/image") return await chatImage(req, env);
       if (req.method === "POST" && p.startsWith("/admin/api/")) {
         if (!(await isAdmin(req, env))) { await sleep(500); return J({ error: "Unauthorized" }, 401); }
         return await admin(p.slice("/admin/api/".length), req, env);
@@ -1153,6 +1536,87 @@ textarea{min-height:56px}
 .rp .row{margin-top:6px}
 .code{font-size:21px}
 @media(max-width:820px){.main{padding:12px 12px 80px}.sup{grid-template-columns:1fr}}
+
+/* ===== v7: Tickets (queue) + Live chat (WhatsApp style, full view) ===== */
+:root{--lcbg:#e9e5dc;--lcdot:rgba(0,0,0,.05);--lcout:#d8f5de;--lcin:#fff;--lcouttx:#0f2a1c;--lcintx:#18211E}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--lcbg:#0b1411;--lcdot:rgba(255,255,255,.04);--lcout:#14573f;--lcin:#1d2924;--lcouttx:#eafff4;--lcintx:#EDF1EA}}
+:root[data-theme=dark]{--lcbg:#0b1411;--lcdot:rgba(255,255,255,.04);--lcout:#14573f;--lcin:#1d2924;--lcouttx:#eafff4;--lcintx:#EDF1EA}
+.lc{display:grid;grid-template-columns:300px minmax(0,1fr);height:calc(100vh - 92px);min-height:440px;border:1px solid var(--ln);border-radius:12px;overflow:hidden;background:var(--pn);position:relative}
+.lc.kopen{grid-template-columns:300px minmax(0,1fr) 330px}
+.lc:not(.kopen) .lcs{display:none}
+.lc>*{min-width:0;min-height:0}
+.lc.full{position:fixed;inset:0;z-index:26;height:auto;border-radius:0;border:0}
+.lcl{display:flex;flex-direction:column;border-right:1px solid var(--ln);background:var(--pn)}
+.lcl-h{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ln);font-weight:700;font-size:14px}
+.lcl-t{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--ln)}
+.lcl-t select{padding:3px 6px;font-size:12px}
+.lci{display:flex;gap:10px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid var(--ln);padding:10px 12px;cursor:pointer;align-items:center}
+.lci:hover,.lci.on{background:var(--soft)}
+.av{flex:none;width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:700;font-size:15px}
+.lcb{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.lt{display:flex;align-items:baseline;gap:8px}
+.lt b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.lt small{color:var(--mut);font-size:11px;flex:none}
+.ls{display:flex;align-items:center;gap:6px;color:var(--mut);font-size:12px}
+.pv2{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ub{flex:none;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--pri2);color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center}
+.lt2{font-size:11px;font-weight:700}.lcw{color:var(--wn)}.lcd{color:var(--un)}
+.lcmain{display:flex;flex-direction:column;background:var(--lcbg)}
+.lcempty{margin:auto;color:var(--mut);text-align:center;padding:20px}
+.lch{display:flex;align-items:center;gap:8px;padding:8px 12px;background:var(--pn);border-bottom:1px solid var(--ln)}
+.lcht{min-width:0}
+.lcht b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lcht small{color:var(--mut);font-size:12px}
+.lcm{flex:1;overflow-y:auto;padding:10px 6%;background-color:var(--lcbg);background-image:radial-gradient(var(--lcdot) 1.3px,transparent 1.3px);background-size:20px 20px}
+.mrow{display:flex;margin:2px 0}.mrow.out{justify-content:flex-end}
+.bb{max-width:min(78%,560px);padding:6px 9px 5px;border-radius:10px;font-size:13.5px;line-height:1.38;white-space:pre-wrap;word-break:break-word;box-shadow:0 1px 1px rgba(0,0,0,.12)}
+.in .bb{background:var(--lcin);color:var(--lcintx);border-top-left-radius:2px}
+.out .bb{background:var(--lcout);color:var(--lcouttx);border-top-right-radius:2px}
+.bb a{color:inherit;text-decoration:underline}
+.mt{float:right;margin:7px 0 -3px 10px;font-size:10.5px;opacity:.65;display:inline-flex;align-items:center;gap:3px;line-height:1}
+.tk{display:inline-flex}.tk svg.i{width:15px;height:15px;stroke-width:2.4}
+.tk.rd{color:#34b7f1;opacity:1}
+.dsep{text-align:center;margin:10px 0 6px}
+.dsep span{background:var(--pn);color:var(--mut);font-size:11.5px;padding:3px 10px;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.1)}
+.sysm{text-align:center;margin:6px 0}
+.sysm span{background:rgba(255,206,86,.25);color:var(--tx);font-size:11.5px;padding:3px 10px;border-radius:8px}
+.mimg img{display:block;max-width:100%;max-height:260px;border-radius:7px;cursor:zoom-in;margin-bottom:4px}
+.ph{padding:18px 30px}
+.typ{display:inline-flex;gap:4px;padding:10px 12px}
+.typ i{width:6px;height:6px;border-radius:50%;background:var(--mut);animation:tp 1.2s infinite}
+.typ i:nth-child(2){animation-delay:.2s}.typ i:nth-child(3){animation-delay:.4s}
+@keyframes tp{0%,60%,100%{opacity:.3;transform:none}30%{opacity:1;transform:translateY(-3px)}}
+.pend .bb{opacity:.7}
+.lcc{display:flex;align-items:flex-end;gap:8px;padding:8px 10px;background:var(--pn);border-top:1px solid var(--ln)}
+.lcc textarea{flex:1;min-height:38px;max-height:120px;resize:none;border-radius:20px;padding:9px 14px;line-height:1.3}
+.lcsend{flex:none;width:40px;height:40px;border-radius:50%;border:0;background:linear-gradient(135deg,var(--pri),var(--pri2));color:#fff;display:grid;place-items:center;cursor:pointer}
+.lcsend svg.i{width:18px;height:18px}
+.lcq{display:flex;gap:6px;overflow-x:auto;padding:6px 10px;background:var(--pn);border-top:1px solid var(--ln);scrollbar-width:none}
+.lcq .chip{white-space:nowrap;flex:0 0 auto}
+.lcclosed{padding:10px 12px;text-align:center;background:var(--pn);border-top:1px solid var(--ln)}
+.lcs{overflow-y:auto;border-left:1px solid var(--ln);background:var(--pn)}
+.mn{position:relative}
+.mn summary{list-style:none;cursor:pointer}.mn summary::-webkit-details-marker{display:none}
+.mnb{position:absolute;right:0;top:100%;z-index:5;background:var(--pn);border:1px solid var(--ln);border-radius:10px;padding:6px;display:grid;gap:6px;min-width:150px;box-shadow:var(--sh)}
+.lcbk{display:none}
+#lbx{position:fixed;inset:0;background:rgba(0,0,0,.88);z-index:70;display:grid;place-items:center;cursor:zoom-out}
+#lbx img{max-width:94vw;max-height:92vh;border-radius:8px}
+.qtag{font-size:11px;font-weight:700;color:var(--wn)}
+@media (max-width:1250px){
+ .lc,.lc.kopen{grid-template-columns:290px minmax(0,1fr)}
+ .lc.kopen .lcs{position:absolute;top:0;right:0;bottom:0;width:min(340px,92%);z-index:3;box-shadow:-10px 0 30px rgba(0,0,0,.3)}
+}
+@media (max-width:860px){
+ .lc,.lc.kopen{display:block;height:calc(100vh - 170px);height:calc(100dvh - 170px)}
+ .lc>*{height:100%}
+ .lc[data-pane=list] .lcmain,.lc[data-pane=list] .lcs,.lc[data-pane=chat] .lcl,.lc[data-pane=chat] .lcs,.lc[data-pane=key] .lcl,.lc[data-pane=key] .lcmain{display:none}
+ .lc[data-pane=key] .lcs{display:block;position:static;width:auto;box-shadow:none}
+ .lc.full{height:auto}
+ .lcbk{display:inline-flex}
+ .lbl2{display:none}
+ .lcm{padding:8px 10px}
+ .bb{max-width:86%}
+}
 </style></head><body>
 
 <div id="login"><div class="lg"><div class="logo">V</div><h1>Vidro admin</h1><div class="m">Sign in to manage licenses and support.</div>
@@ -1237,10 +1701,20 @@ textarea{min-height:56px}
 
 <section id="v-support" hidden>
 <div class="sup" id="supwrap">
-<div class="pn" id="tlistp"><h2>Live chat queue <span class="sp"></span><span class="seg"><button data-tf="open" class="on">Open</button><button data-tf="done">Closed</button><button data-tf="all">All</button></span></h2>
-<div class="row" style="padding:8px 12px;border-bottom:1px solid var(--ln)"><button class="bt sm" data-a="alerts">Turn on alerts</button><button class="bt sm" data-a="trefresh">Refresh</button><button class="bt sm bad" data-a="tclearall" title="Delete all closed requests and their messages">Clear all closed</button></div>
+<div class="pn" id="tlistp"><h2>Ticket queue <span class="sp"></span><span class="seg"><button data-tf="open" class="on">Queue</button><button data-tf="done">Closed</button><button data-tf="all">All</button></span></h2>
+<div class="row" style="padding:8px 12px;border-bottom:1px solid var(--ln)"><button class="bt sm" data-a="alerts">Turn on alerts</button><button class="bt sm" data-a="trefresh">Refresh</button><button class="bt sm bad" data-a="tclearall" title="Delete all closed requests and their messages">Clear all closed</button><label class="m" style="display:inline-flex;align-items:center;gap:5px;margin-left:auto">At once <select id="tkmax" title="Tickets handled at the same time"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label></div>
 <div class="tl" id="tl"></div></div>
 <div class="pn" id="tpane"><div class="empty" style="margin:auto">Pick a request on the left.</div></div>
+</div></section>
+
+<section id="v-live" hidden>
+<div class="lc kopen" id="lcwrap" data-pane="list">
+<div class="lcl" id="lclist">
+<div class="lcl-h">Live chat <span style="flex:1"></span><span class="seg"><button data-lf="active" class="on">Active</button><button data-lf="done">Closed</button><button data-lf="all">All</button></span><button class="bt sm ic" data-l="full" id="lcfullb2" title="Full view"><svg class="i"><use href="#i-full"/></svg></button></div>
+<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
+<div class="tl" id="lcl"></div></div>
+<div class="lcmain" id="lcmain"><div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div></div>
+<div class="lcs" id="lcside"></div>
 </div></section>
 
 <section id="v-more" hidden>
@@ -1277,17 +1751,23 @@ textarea{min-height:56px}
 <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
 <symbol id="i-down" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
 <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+<symbol id="i-ticket" viewBox="0 0 24 24"><path d="M4 6h16v4a2 2 0 0 0 0 4v4H4v-4a2 2 0 0 0 0-4zM14 6v12"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+<symbol id="i-full" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></symbol>
+<symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9z"/></symbol>
+<symbol id="i-tick" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+<symbol id="i-ticks" viewBox="0 0 24 24"><path d="M2 12.5l4.5 4.5L16 7.5M10 15.5l1.5 1.5L21.5 7.5"/></symbol>
 </defs></svg>
 
 <script>
 var PW=sessionStorage.getItem("pw")||(function(){try{return localStorage.getItem("pwr")||""}catch(e){return ""}})(),ALL=[],SKEW=0,VIEW="dash",TAB="all",SORT="new",SEL={},DK=null,DINFO=null,ACT=[],DEVLOG=[],FREE=null,TK=[],MS=[],TSEL=null,TF="open",TT="chat",LASTMSG=null,DRAFT={},OPENN=0;
 var PRESETS=[["1 min",1,"minute"],["5 min",5,"minute"],["30 min",30,"minute"],["1 hour",1,"hour"],["6 hours",6,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["90 days",90,"day"],["1 year",365,"day"],["Lifetime",0,"lifetime"]];
 var QUICK=[["1 min test",1,"minute"],["1 hour",1,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["Lifetime",0,"lifetime"]];
-var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["support","Live chat","chat"],["reset","Phone reset","phone"]];
-var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["more","More","more"]];
-var MORE=[["support","Live chat","Customers wait in a queue, you chat with one at a time","chat"],["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
+var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["support","Tickets","ticket"],["live","Live chat","chat"],["reset","Phone reset","phone"]];
+var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["support","Tickets","ticket"],["live","Chat","chat"],["more","More","more"]];
+var MORE=[["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
 function inMore(v){return v=="more"||MORE.some(function(m){return m[0]==v})}
-var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Live chat",reset:"Phone reset"};
+var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Tickets",live:"Live chat",reset:"Phone reset"};
 var CATN={device:"Changed or reset phone",key:"Key not working",renew:"Key expired or renew",payment:"Payment or buying a key",other:"Other"};
 var CANNED=[["Phone approved","Your phone is approved. Open Vidro and tap Activate."],["Send screenshot","Please send a screenshot of what you see on the screen."],["Key extended","Your key was extended. Open Vidro so it can refresh."],["Payment info","Thanks! Please send your payment receipt and I will send your key."],["Closing","Thanks for contacting us. Closing this request, write again any time."]];
 
@@ -1321,17 +1801,18 @@ function showApp(ok){$("login").hidden=ok;$("app").hidden=!ok}
 function load(){return api("list").then(function(d){ALL=d.licenses;SKEW=d.now-Date.now();try{sessionStorage.setItem("pw",PW);if($("rem").checked||localStorage.getItem("pwr")!==null)localStorage.setItem("pwr",PW)}catch(e){}showApp(true);drawAll();loadActivity();loadDeviceLogs();poll()}).catch(function(e){if(/password/i.test(e.message)){$("err").textContent=e.message;showApp(false)}else toast(e.message)})}
 function loadActivity(){return api("activity").then(function(d){ACT=d.items;if(VIEW=="dash")drawDash()}).catch(function(){})}
 function loadDeviceLogs(){return api("device-logs").then(function(d){DEVLOG=d.items||[];SKEW=d.now-Date.now();if(VIEW=="devices")drawDeviceLogs()}).catch(function(){})}
-function drawAll(){drawNav();drawDash();drawKeys();drawDeviceLogs();drawDrawerLive();if(VIEW=="support")drawSupport()}
+function drawAll(){drawNav();drawDash();drawKeys();drawDeviceLogs();drawDrawerLive();if(VIEW=="support")drawSupport();if(VIEW=="live")lcList()}
 
 /* ---------- navigation ---------- */
-function go(v){VIEW=v;["dash","keys","devices","free","new","support","reset","more"].forEach(function(x){$("v-"+x).hidden=x!=v});$("vt").textContent=TITLES[v];drawNav();if(v=="more")drawMore();if(v=="support")loadTickets();if(v=="dash"){drawDash();loadActivity()}if(v=="keys")drawKeys();if(v=="devices")loadDeviceLogs();if(v=="free")loadFree();if(v=="new")hint();window.scrollTo(0,0)}
+function go(v){VIEW=v;["dash","keys","devices","free","new","support","live","reset","more"].forEach(function(x){$("v-"+x).hidden=x!=v});$("vt").textContent=TITLES[v];drawNav();if(v=="more")drawMore();if(v=="support")loadTickets();if(v!="live"&&LC.full)lcFull(false);if(v=="live")lcEnter();if(v=="dash"){drawDash();loadActivity()}if(v=="keys")drawKeys();if(v=="devices")loadDeviceLogs();if(v=="free")loadFree();if(v=="new")hint();window.scrollTo(0,0)}
 function drawMore(){$("mgrid").innerHTML=MORE.map(function(m){return'<button class="mc" data-v="'+m[0]+'"><span class="mi">'+ic(m[3])+'</span><b>'+m[1]+(m[0]=="support"&&OPENN?' <span class="bdg" style="position:static;margin-left:6px">'+OPENN+"</span>":"")+'</b><span class="m">'+m[2]+"</span></button>"}).join("")}
-function drawNav(){var h="",t="";NAV.forEach(function(n){var b=n[0]=="support"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"";h+='<button class="nv'+(VIEW==n[0]?" on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>";});TABS.forEach(function(n){var b=n[0]=="more"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"",on=n[0]=="more"?inMore(VIEW):VIEW==n[0];t+='<button class="'+(on?"on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>"});$("nav").innerHTML=h;$("tabbar").innerHTML=t;document.title=(OPENN?"("+OPENN+") ":"")+"Vidro admin"}
+function cntOf(v){return v=="support"?OPENN:v=="live"?LCN:0}
+function drawNav(){var h="",t="";NAV.forEach(function(n){var c=cntOf(n[0]),b=c?'<span class="bdg">'+c+"</span>":"";h+='<button class="nv'+(VIEW==n[0]?" on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>"});TABS.forEach(function(n){var c=cntOf(n[0]),b=c?'<span class="bdg">'+c+"</span>":"",on=n[0]=="more"?inMore(VIEW):VIEW==n[0];t+='<button class="'+(on?"on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>"});$("nav").innerHTML=h;$("tabbar").innerHTML=t;document.title=((OPENN+LCN)?"("+(OPENN+LCN)+") ":"")+"Vidro admin"}
 
 /* ---------- dashboard ---------- */
 function drawDash(){var c={total:ALL.length,active:0,unused:0,expired:0,soon:0,online:0};var n=now(),soon=[];
 ALL.forEach(function(l){var g=group(l);c[g]++;if(online(l))c.online++;if(!l.revoked&&l.expires&&l.expires>n&&l.expires-n<86400000){c.soon++;soon.push(l)}});
-var S=[["Total keys",c.total,"all","var(--pri)"],["Active",c.active,"active","var(--ok)"],["Unused",c.unused,"unused","var(--un)"],["Ending in 24h",c.soon,"soon","var(--wn)"],["Expired",c.expired,"expired","var(--bd)"],["Phones online",c.online,"online","var(--pri2)"],["Live chat waiting",OPENN,"support","var(--bd)"]];
+var S=[["Total keys",c.total,"all","var(--pri)"],["Active",c.active,"active","var(--ok)"],["Unused",c.unused,"unused","var(--un)"],["Ending in 24h",c.soon,"soon","var(--wn)"],["Expired",c.expired,"expired","var(--bd)"],["Phones online",c.online,"online","var(--pri2)"],["Tickets waiting",OPENN,"support","var(--bd)"],["Live chats waiting",LCN,"live","var(--wn)"]];
 $("stats").innerHTML=S.map(function(s){return'<div class="pn stat" style="--c:'+s[3]+'" data-a="stat" data-f="'+s[2]+'"><b>'+s[1]+"</b><span>"+s[0]+"</span></div>"}).join("");
 $("quick").innerHTML=QUICK.map(function(q,i){return'<button class="bt" data-a="quick" data-i="'+i+'">'+ic("plus")+q[0]+"</button>"}).join("");
 soon.sort(function(a,b){return a.expires-b.expires});
@@ -1416,26 +1897,28 @@ function makeKeys(body,target){return api("create",body).then(function(d){var mi
 
 /* ---------- support ---------- */
 function badge(n){OPENN=n;drawNav();if(VIEW=="dash")drawDash()}
-function ping(){toast("New live chat message");try{navigator.vibrate&&navigator.vibrate(200)}catch(e){}try{var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();setTimeout(function(){o.stop()},180)}catch(e){}try{if(window.Notification&&Notification.permission=="granted")new Notification("Vidro live chat","New live chat message")}catch(e){}}
-function poll(){if(!PW||$("app").hidden)return;api("tcount").then(function(d){if(LASTMSG!==null&&d.last>LASTMSG){ping();if(VIEW=="support")loadTickets()}LASTMSG=d.last;badge(d.open)}).catch(function(){})}
-function loadTickets(){return api("tickets").then(function(d){SKEW=d.now-Date.now();TK=d.tickets;MS=d.messages;LASTMSG=d.last;badge(d.open);drawSupport()}).catch(bad)}
-function tstate(t){var ms=MS.filter(function(m){return m.ticket_id==t.id&&m.sender!="sys"}),last=ms.length?ms[ms.length-1]:null;return{ms:ms,last:last,open:t.status=="open",wait:t.status=="open"&&last&&last.sender=="user"}}
+function ping(t){t=t||"New message";toast(t);try{navigator.vibrate&&navigator.vibrate(200)}catch(e){}try{var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();setTimeout(function(){o.stop()},180)}catch(e){}try{if(window.Notification&&Notification.permission=="granted")new Notification("Vidro support",{body:t})}catch(e){}}
+function poll(){if(!PW||$("app").hidden)return;api("counts").then(function(d){SKEW=d.now-Date.now();var nt=LASTMSG!==null&&d.tk_last>LASTMSG,nc=LCLAST!==null&&d.lc_last>LCLAST&&VIEW!="live";if(nt){ping("New support ticket message");if(VIEW=="support")loadTickets()}else if(nc)ping("New live chat message");LASTMSG=d.tk_last;LCLAST=d.lc_last;badge(d.tk_open+d.tk_queued);if(VIEW!="live")LCN=Math.max(d.lc_unread,d.lc_wait);drawNav();if(VIEW=="support"&&TKQ!==null&&d.tk_queued!=TKQ)loadTickets();TKQ=d.tk_queued}).catch(function(){})}
+function loadTickets(){return api("tickets").then(function(d){SKEW=d.now-Date.now();TK=d.tickets;MS=d.messages;LASTMSG=d.last;TKI={avg:d.avg_min||10,max:d.tk_max||1};TKQ=d.queued;badge(d.open+d.queued);var sm=$("tkmax");if(sm&&document.activeElement!==sm)sm.value=String(TKI.max);drawSupport()}).catch(bad)}
+function tstate(t){var ms=MS.filter(function(m){return m.ticket_id==t.id&&m.sender!="sys"}),last=ms.length?ms[ms.length-1]:null;return{ms:ms,last:last,open:t.status=="open",queued:t.status=="queued",wait:t.status=="open"&&last&&last.sender=="user"}}
+function tkEta(n){return Math.max(1,Math.ceil(n*TKI.avg/TKI.max))}
 var KDEVC={};
 function kdevHtml(k){var d=KDEVC[k];if(!d)return'<div class="m">Loading...</div>';return(d.length?d.map(function(x){return'<div class="dev"><div><div class="mono">'+esc(x.device.slice(0,12))+'...</div><div class="m">first '+fmt(x.first_seen)+" · last seen "+ago(x.last_seen)+'</div></div><button class="bt sm bad" data-a="removedev" data-k="'+esc(k)+'" data-d="'+esc(x.device)+'">Sign out</button></div>'}).join(""):'<div class="m">No phones registered.</div>')+'<div class="m" style="margin-top:6px">Authorize adds a phone to this key. To undo it, tap Sign out on that phone.</div>'}
 function kdevLoad(t){var k=t.license_key;api("info",{license_key:k}).then(function(d){SKEW=d.now-Date.now();KDEVC[k]=d.devices;var e=$("kdev_"+t.id);if(e)e.innerHTML=kdevHtml(k)}).catch(function(){})}
-function drawSupport(){var keepR=TSEL&&$("r_"+TSEL)?$("r_"+TSEL).value:null;if(keepR!==null)DRAFT[TSEL]=keepR;
-var list=TK.filter(function(t){return TF=="all"||(TF=="open"?t.status=="open":t.status!="open")}),h="";
-if(TF=="open"){list.sort(function(a,b){return a.created_at-b.created_at||(a.id<b.id?-1:1)});TSEL=list.length?list[0].id:null}
-list.forEach(function(t,qi){var s=tstate(t),c=!s.open?"var(--ok)":s.wait?"var(--wn)":"var(--un)",lm=s.last,wt=TF=="open"&&qi>0;h+='<button class="ti'+(TSEL==t.id?" on":"")+'"'+(wt?' style="opacity:.55;cursor:default"':' data-a="tsel" data-t="'+esc(t.id)+'"')+'>'+(TF=="open"?'<span class="m" style="font-weight:700">'+(qi==0?"Now chatting":"Waiting #"+(qi+1))+"</span>":"")+'<b><span class="dot" style="--c:'+c+'"></span>'+esc(CATN[t.category]||t.category)+'<span class="m" style="margin-left:auto;font-weight:400">'+ago(t.created_at)+'</span></b><div class="pv">'+(t.license_key?esc(t.license_key)+" · ":"")+esc(lm?lm.text||"[photo]":t.message)+"</div></button>"});
+function drawSupport(){var QN={};TK.filter(function(x){return x.status=="queued"}).sort(function(a,b){return a.created_at-b.created_at||(a.id<b.id?-1:1)}).forEach(function(x,i){QN[x.id]=i+1});var keepR=TSEL&&$("r_"+TSEL)?$("r_"+TSEL).value:null;if(keepR!==null)DRAFT[TSEL]=keepR;
+var list=TK.filter(function(t){return TF=="all"||(TF=="open"?t.status!="done":t.status=="done")}),h="";
+if(TF=="open"){list.sort(function(a,b){var ra=a.status=="open"?0:1,rb=b.status=="open"?0:1;return ra-rb||a.created_at-b.created_at||(a.id<b.id?-1:1)})}
+if(!list.some(function(x){return x.id==TSEL})){var fo=list.filter(function(x){return x.status=="open"})[0];TSEL=fo?fo.id:(list[0]?list[0].id:null)}
+list.forEach(function(t){var s=tstate(t),c=s.queued?"var(--wn)":!s.open?"var(--ok)":s.wait?"var(--bd)":"var(--un)",lm=s.last,tag=s.queued?"Queue #"+QN[t.id]+" · about "+tkEta(QN[t.id])+" min":(s.open?"Now chatting":"");h+='<button class="ti'+(TSEL==t.id?" on":"")+'" data-a="tsel" data-t="'+esc(t.id)+'">'+(tag?'<span class="m" style="font-weight:700">'+tag+"</span>":"")+'<b><span class="dot" style="--c:'+c+'"></span>'+esc(CATN[t.category]||t.category)+'<span class="m" style="margin-left:auto;font-weight:400">'+ago(t.created_at)+'</span></b><div class="pv">'+(t.license_key?esc(t.license_key)+" · ":"")+esc(lm?lm.text||"[photo]":t.message)+"</div></button>"});
 $("tl").innerHTML=h||'<div class="empty">No '+(TF=="all"?"":TF=="open"?"open ":"closed ")+"requests.</div>";
 Array.prototype.forEach.call(document.querySelectorAll("[data-tf]"),function(b){b.className=b.getAttribute("data-tf")==TF?"on":""});
 var t=TK.filter(function(x){return x.id==TSEL})[0];$("supwrap").className="sup"+(t?" thr":"");
-if(!t){$("tpane").innerHTML='<div class="empty" style="margin:auto">'+(TF=="open"?"No customers waiting. The next live chat appears here.":"Pick a request on the left.")+"</div>";return}
+if(!t){$("tpane").innerHTML='<div class="empty" style="margin:auto">'+(TF=="open"?"No tickets in the queue. A new ticket opens here by itself.":"Pick a request on the left.")+"</div>";return}
 var s=tstate(t),inf={};try{inf=JSON.parse(t.info||"{}")}catch(e){}var w=wa(t.contact),id=esc(t.id);
 var meta=[inf.model,inf.android?"Android "+inf.android:"",inf.app?"app "+inf.app:"",inf.code?"error: "+inf.code:"",inf.req?"request "+inf.req:""].filter(Boolean).join(", ");
 var ch=MS.filter(function(m){return m.ticket_id==t.id}).map(function(m){if(m.sender=="sys")return'<div class="sys">'+esc(m.text)+"</div>";return'<div class="bub '+m.sender+'">'+esc(m.text)+(m.img?'<div style="margin-top:6px"><button class="bt sm" data-a="timg" data-m="'+m.id+'">View photo</button><div id="im_'+m.id+'"></div></div>':"")+"<small>"+ago(m.created_at)+"</small></div>"}).join("");
 var kl=t.license_key?ALL.filter(function(l){return l.key==t.license_key})[0]:null,tt=(s.open&&TT=="key")?"key":"chat";
-var p='<div class="th"><div class="row">'+(TF=="open"?"":'<button class="bt sm back" data-a="tback">'+ic("back")+'Back</button>')+'<b style="font-size:15px">'+esc(CATN[t.category]||t.category)+'</b>'+(TF=="open"?'<span class="m">· '+(list.length-1)+' waiting after this chat</span>':"")+'<span class="st s-'+(!s.open?"ok":s.wait?"wn":"un")+'">'+(!s.open?"Closed":s.wait?"Waiting for you":"Replied")+'</span></div>'
+var p='<div class="th"><div class="row">'+(TF=="open"?"":'<button class="bt sm back" data-a="tback">'+ic("back")+'Back</button>')+'<b style="font-size:15px">'+esc(CATN[t.category]||t.category)+'</b>'+(TF=="open"?'<span class="m">· '+Object.keys(QN).length+' in the queue</span>':"")+'<span class="st s-'+(s.queued?"wn":!s.open?"ok":s.wait?"wn":"un")+'">'+(s.queued?"In queue #"+QN[t.id]+" · about "+tkEta(QN[t.id])+" min":!s.open?"Closed":s.wait?"Waiting for you":"Replied")+'</span></div>'
 +'<div class="m" style="margin-top:6px">'+(t.license_key?'<a href="#" data-a="openkey" data-k="'+esc(t.license_key)+'" class="mono">'+esc(t.license_key)+"</a>":"no key")+(t.contact?" · "+esc(t.contact)+(w?' · <a href="'+w+'" target="_blank" rel="noopener">WhatsApp</a>':""):"")+(meta?"<br>"+esc(meta):"")+"</div>"
 +(s.open?'<div class="tt"><button data-tt="chat" class="'+(tt=="chat"?"on":"")+'">'+ic("chat")+'Chat</button><button data-tt="key" class="'+(tt=="key"?"on":"")+'">'+ic("keys")+'Key</button></div>':"")+"</div>";
 if(tt=="key"){var kt='';
@@ -1448,10 +1931,186 @@ if(t.license_key)kt+='<div class="kx"><button class="bt sm" data-a="tkeyagain" d
 else kt+='<div class="kl"><span>Customer key</span><div class="kc"><input id="tl_'+id+'" placeholder="VID-XXXX-XXXX-XXXX-XXXX"><button class="bt" data-a="tlink" data-t="'+id+'">Link</button></div></div>';
 p+='<div class="kp">'+kt+'<div class="m" style="margin-top:12px">The customer gets the key and all details in the chat. You will be taken back to Chat after sending.</div></div>'}
 else{p+='<div class="chat" id="chat">'+ch+"</div>";
-if(s.open)p+='<div class="rp"><div class="qr">'+CANNED.map(function(q,i){return'<button class="chip" data-a="qr" data-i="'+i+'">'+esc(q[0])+"</button>"}).join("")+'</div><textarea id="r_'+id+'" placeholder="Write a reply  (Ctrl+Enter to send)"></textarea><input type="file" accept="image/*" id="f_'+id+'" hidden><div class="ra"><button class="bt pri" data-a="tsend" data-t="'+id+'">Send reply</button><button class="bt ic" data-a="tphoto" data-t="'+id+'" id="pb_'+id+'" title="Photo"><svg class="i"><use href="#i-img"/></svg></button><button class="bt" data-a="tdone" data-t="'+id+'">Close</button><button class="bt" data-a="tclose" data-t="'+id+'" title="Close this request and wipe all its messages">Close &amp; clear</button><button class="bt bad" data-a="tdel" data-t="'+id+'">Delete</button></div></div>';
+if(s.open)p+='<div class="rp"><div class="qr">'+CANNED.map(function(q,i){return'<button class="chip" data-a="qr" data-i="'+i+'">'+esc(q[0])+"</button>"}).join("")+'</div><textarea id="r_'+id+'" placeholder="Write a reply  (Ctrl+Enter to send)"></textarea><input type="file" accept="image/*" id="f_'+id+'" hidden><div class="ra"><button class="bt pri" data-a="tsend" data-t="'+id+'">Send reply</button><button class="bt ic" data-a="tphoto" data-t="'+id+'" id="pb_'+id+'" title="Photo"><svg class="i"><use href="#i-img"/></svg></button><button class="bt" data-a="tdone" data-t="'+id+'" title="Close this ticket. The next one in the queue opens by itself">Close &amp; next</button><button class="bt" data-a="tclose" data-t="'+id+'" title="Close this request and wipe all its messages">Close &amp; clear</button><button class="bt bad" data-a="tdel" data-t="'+id+'">Delete</button></div></div>';
+else if(s.queued)p+='<div class="rp"><div class="m" style="margin-bottom:8px">This customer waits in the queue (#'+QN[t.id]+'). The ticket opens by itself when the open one is closed. You can also open it now.</div><div class="row"><button class="bt pri" data-a="topen" data-t="'+id+'">Open now (skip the queue)</button><button class="bt" data-a="tdone" data-t="'+id+'">Cancel ticket</button><button class="bt bad" data-a="tdel" data-t="'+id+'" style="margin-left:auto">Delete</button></div></div>';
 else p+='<div class="rp"><div class="row"><button class="bt" data-a="topen" data-t="'+id+'">Reopen</button><button class="bt" data-a="tclr" data-t="'+id+'" title="Wipe all messages of this request">Clear chat</button><button class="bt bad" data-a="tdel" data-t="'+id+'" style="margin-left:auto">Delete</button></div></div>'}
 var cc=$("chat"),stick=!cc||cc.scrollHeight-cc.scrollTop-cc.clientHeight<60,same=cc&&cc.getAttribute("data-t")==t.id;
 $("tpane").innerHTML=p;if(tt=="key"){if(t.license_key)kdevLoad(t);return}$("chat").setAttribute("data-t",t.id);var r=$("r_"+t.id);if(r&&DRAFT[t.id])r.value=DRAFT[t.id];photoUi(t.id);if(stick||!same)$("chat").scrollTop=$("chat").scrollHeight}
+
+/* ---------- LIVE CHAT (own flow, WhatsApp style, full view) ---------- */
+var LC={list:[],sel:null,filter:"active",msgs:[],seen:{},last:0,chat:null,meta:{},max:3,avg:8,kopen:true,prevUnread:null,kd:null,kfor:"",pendId:0,qopen:false,busy:false,full:false,draft:{},photo:"",typingAt:0,cst:"",tick:0};
+var LCN=0,LCLAST=null,TKQ=null,TKI={avg:10,max:1},LCIMG={};
+function hm(t){return new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}
+function dkey(t){var d=new Date(t);return d.getFullYear()+"-"+d.getMonth()+"-"+d.getDate()}
+function dlabel(t){if(dkey(t)==dkey(now()))return"Today";if(dkey(t)==dkey(now()-86400000))return"Yesterday";return new Date(t).toLocaleDateString([],{day:"numeric",month:"short",year:"numeric"})}
+function lcWhen(t){return dkey(t)==dkey(now())?hm(t):new Date(t).toLocaleDateString([],{day:"numeric",month:"short"})}
+function lcTitle(c){var l=c.license_key?find(c.license_key):null;if(l&&l.note)return l.note;if(c.license_key)return c.license_key;return"Guest "+String(c.device||"").slice(0,6)}
+function lcAv(c){var s=String(c.device||c.id||""),h=0;for(var i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))%360;return'<span class="av" style="background:hsl('+h+',38%,40%)">'+esc(lcTitle(c).charAt(0).toUpperCase())+"</span>"}
+function lcLink(s){return s.replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>')}
+function lcCur(){return LC.list.filter(function(c){return c.id==LC.sel})[0]||null}
+function setPane(p){var w=$("lcwrap");if(w)w.setAttribute("data-pane",p)}
+function lcQueueInfo(){var o={};LC.list.filter(function(c){return c.status=="wait"}).sort(function(a,b){return a.created_at-b.created_at}).forEach(function(c,i){o[c.id]={pos:i+1,eta:Math.max(1,Math.ceil((i+1)*LC.avg/LC.max))}});return o}
+
+function lcEnter(){
+ LC.kopen=window.innerWidth>1250;var w=$("lcwrap");w.classList.toggle("kopen",LC.kopen);
+ if(!LC.sel)setPane("list");
+ lcLoadList().then(function(){if(LC.sel)return lcPull(true)});
+}
+function lcFull(on){LC.full=on;var w=$("lcwrap");if(w)w.classList.toggle("full",on);var b=$("lcfullb");if(b)b.innerHTML=ic("full")+'<span class="lbl2">'+(on?"Exit full view":"Full view")+"</span>"}
+function lcLoadList(){return api("clist").then(function(d){
+ SKEW=d.now-Date.now();LC.list=d.chats;LC.max=d.lc_max||3;LC.avg=d.avg_min||8;
+ var tot=0;d.chats.forEach(function(c){if(c.status!="done"&&(c.id!=LC.sel||document.hidden))tot+=c.unread});
+ if(LC.prevUnread!==null&&tot>LC.prevUnread)ping("New live chat message");LC.prevUnread=tot;
+ var u=0;d.chats.forEach(function(c){if(c.status!="done"&&c.unread)u++});LCN=u;drawNav();
+ var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);
+ lcList();lcHead()}).catch(function(){})}
+function lcList(){
+ var q=lcQueueInfo(),L=LC.list.filter(function(c){var act=c.status!="done";return LC.filter=="all"||(LC.filter=="active"?act:!act)});
+ L.sort(function(a,b){var ra=a.status=="wait"?0:a.status=="live"?1:2,rb=b.status=="wait"?0:b.status=="live"?1:2;if(ra!=rb)return ra-rb;if(ra==0)return a.created_at-b.created_at;return b.last_at-a.last_at});
+ var h=L.map(function(c){
+  var pv=c.last_sender=="admin"?"You: ":"",txt=(c.last_img&&!c.last_text)?"Photo":(c.last_text||"");
+  var tag=c.status=="wait"&&q[c.id]?'<span class="lt2 lcw">Waiting #'+q[c.id].pos+" · about "+q[c.id].eta+" min</span>":c.status=="done"?'<span class="lt2 lcd">Closed</span>':"";
+  return'<button class="lci'+(LC.sel==c.id?" on":"")+'" data-l="sel" data-id="'+esc(c.id)+'">'+lcAv(c)+'<span class="lcb"><span class="lt"><b>'+esc(lcTitle(c))+"</b><small>"+(c.last_at?lcWhen(c.last_at):"")+'</small></span><span class="ls"><span class="pv2">'+esc(pv+txt)+"</span>"+(c.unread?'<span class="ub">'+c.unread+"</span>":"")+"</span>"+tag+"</span></button>"}).join("");
+ $("lcl").innerHTML=h||'<div class="empty">'+(LC.filter=="done"?"No closed chats.":"No customers are chatting right now.")+"</div>";
+ Array.prototype.forEach.call(document.querySelectorAll("[data-lf]"),function(b){b.className=b.getAttribute("data-lf")==LC.filter?"on":""});
+ var w=LC.list.filter(function(c){return c.status=="wait"}).length,l=LC.list.filter(function(c){return c.status=="live"}).length;
+ $("lcstat").textContent=l+" live · "+w+" waiting"}
+
+function lcSelect(id){
+ LC.sel=id;LC.msgs=[];LC.seen={};LC.last=0;LC.chat=null;LC.meta={};LC.kd=null;LC.kfor="";LC.photo="";LC.qopen=false;LC.cst="";
+ lcBuildFrame();setPane("chat");lcList();lcPull(true)}
+function lcBuildFrame(){
+ var c=lcCur();if(!c){$("lcmain").innerHTML='<div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div>';return}
+ $("lcmain").innerHTML='<div class="lch"><button class="bt ic lcbk" data-l="back" title="Back">'+ic("back")+'</button><span id="lcav">'+lcAv(c)+'</span><div class="lcht"><b id="lcn"></b><small id="lcsub"></small></div><span class="sp" style="flex:1"></span>'
+ +'<button class="bt sm" data-l="key" title="Customer and key">'+ic("keys")+'<span class="lbl2">Key</span></button>'
+ +'<button class="bt sm" data-l="full" id="lcfullb" title="Full view">'+ic("full")+'<span class="lbl2">'+(LC.full?"Exit full view":"Full view")+"</span></button>"
+ +'<button class="bt sm" data-l="done" id="lcdoneb">Close chat</button>'
+ +'<details class="mn"><summary class="bt sm ic">'+ic("more")+'</summary><div class="mnb"><button class="bt sm" data-l="clear">Clear messages</button><button class="bt sm bad" data-l="del">Delete chat</button></div></details></div>'
+ +'<div class="lcm" id="lcm"><div id="lcmi"></div><div class="mrow in" id="lctyp" hidden><div class="bb typ"><i></i><i></i><i></i></div></div></div><div class="lcq" id="lcq" hidden></div><div class="lcc" id="lcc"></div>';
+ lcHead();lcComposer()}
+function lcHead(){
+ var c=lcCur(),ch=LC.chat,m=LC.meta;if(!$("lcn")||(!c&&!ch))return;var o=ch||c,st=(ch&&ch.status)||c.status,q=c?lcQueueInfo()[c.id]:null,sub;
+ if(st=="done")sub="Closed";else if(m.user_typing)sub="typing...";else if(st=="wait"&&q)sub="Waiting in queue #"+q.pos+" · about "+q.eta+" min";else if(m.user_online)sub="online";else sub=c&&c.user_seen?"last seen "+ago(c.user_seen):"offline";
+ $("lcn").textContent=lcTitle(o);$("lcsub").textContent=sub;$("lcav").innerHTML=lcAv(o);
+ var d=$("lcdoneb");if(d)d.hidden=st=="done";
+ var t=$("lctyp");if(t)t.hidden=!m.user_typing}
+function lcComposer(){
+ var box=$("lcc");if(!box)return;var c=lcCur(),st=(LC.chat&&LC.chat.status)||(c&&c.status)||"live";LC.cst=st;
+ if(st=="done"){box.className="lcclosed";box.innerHTML='<div class="m" style="margin-bottom:8px">This chat is closed.</div><div class="row" style="justify-content:center"><button class="bt pri" data-l="reopen">Reopen chat</button><button class="bt" data-l="clear">Clear messages</button><button class="bt bad" data-l="del">Delete</button></div>';$("lcq").hidden=true;return}
+ box.className="lcc";
+ box.innerHTML='<input type="file" accept="image/*" id="lcf" hidden><button class="bt ic" data-l="photo" id="lcpb" title="Photo">'+ic("img")+'</button><button class="bt ic" data-l="quick" title="Quick replies">'+ic("bolt")+'</button><textarea id="lci" rows="1" placeholder="Type a message"></textarea><button class="lcsend" data-l="send" title="Send (Enter)">'+ic("send")+"</button>";
+ $("lci").value=LC.draft[LC.sel]||"";lcAutosize();lcPhotoUi();lcQuick()}
+function lcQuick(){var q=$("lcq");if(!q)return;if(!LC.qopen||LC.cst=="done"){q.hidden=true;return}q.hidden=false;q.innerHTML=CANNED.map(function(x,i){return'<button class="chip" data-l="qr" data-i="'+i+'">'+esc(x[0])+"</button>"}).join("")}
+function lcPhotoUi(){var b=$("lcpb");if(b){b.className="bt ic"+(LC.photo?" pri":"");b.title=LC.photo?"Photo added - tap to remove":"Photo"}}
+function lcAutosize(){var t=$("lci");if(!t)return;t.style.height="auto";t.style.height=Math.min(120,t.scrollHeight)+"px"}
+
+function lcBub(m){
+ if(m.sender=="sys")return'<div class="sysm"><span>'+esc(m.text)+"</span></div>";
+ var out=m.sender=="admin",h='<div class="mrow '+(out?"out":"in")+'"><div class="bb">';
+ if(m.img)h+='<div class="mimg" id="lim_'+m.id+'"><div class="m ph">Loading photo...</div></div>';
+ if(m.text)h+=lcLink(esc(m.text));
+ return h+'<span class="mt">'+hm(m.created_at)+(out?'<i class="tk" data-mid="'+m.id+'">'+ic("tick")+"</i>":"")+"</span></div></div>"}
+function lcAppend(arr,first){
+ var box=$("lcm"),mi=$("lcmi");if(!box||!mi)return;
+ var stick=first||box.scrollHeight-box.scrollTop-box.clientHeight<90,added=0;
+ arr.forEach(function(m){
+  if(LC.seen[m.id])return;LC.seen[m.id]=1;
+  var prev=LC.msgs[LC.msgs.length-1];
+  if(!prev||dkey(prev.created_at)!=dkey(m.created_at))mi.insertAdjacentHTML("beforeend",'<div class="dsep"><span>'+dlabel(m.created_at)+"</span></div>");
+  LC.msgs.push(m);mi.insertAdjacentHTML("beforeend",lcBub(m));added++;
+  if(m.img)lcLoadImg(m.id)});
+ if(added&&stick)box.scrollTop=box.scrollHeight}
+function lcTicks(){var ur=LC.meta.user_read||0;Array.prototype.forEach.call(document.querySelectorAll("#lcm .tk"),function(el){if(!el.classList.contains("rd")&&+el.getAttribute("data-mid")<=ur){el.classList.add("rd");el.innerHTML=ic("ticks")}})}
+function lcLoadImg(mid){if(LCIMG[mid]){lcShowImg(mid);return}api("cimg",{id:mid}).then(function(d){if(d.img){LCIMG[mid]=d.img;lcShowImg(mid)}}).catch(function(){})}
+function lcShowImg(mid){var e=$("lim_"+mid);if(e)e.innerHTML='<img alt="photo" data-l="zoom" data-m="'+mid+'" src="data:image/jpeg;base64,'+LCIMG[mid]+'">'}
+function lcZoom(mid){if(!LCIMG[mid])return;var d=document.createElement("div");d.id="lbx";d.innerHTML='<img alt="photo" src="data:image/jpeg;base64,'+LCIMG[mid]+'">';d.onclick=function(){d.remove()};document.body.appendChild(d)}
+
+function lcPull(read){
+ var id=LC.sel;if(!id)return Promise.resolve();
+ return api("cchat",{id:id,since:LC.last,read:!document.hidden&&read!==false}).then(function(d){
+  if(LC.sel!=id)return;
+  SKEW=d.now-Date.now();var first=LC.last==0;
+  LC.chat=d.chat;LC.meta={user_typing:d.user_typing,user_online:d.user_online,user_read:d.user_read};
+  if(d.messages.length)LC.last=d.messages[d.messages.length-1].id;
+  lcAppend(d.messages,first);lcTicks();lcHead();
+  if(d.chat.status!=LC.cst)lcComposer();
+  var kf=d.chat.id+"|"+d.chat.license_key;if(LC.kfor!=kf){LC.kfor=kf;lcKeyReload()}
+ }).catch(function(e){if(/not found/i.test(e.message)){LC.sel=null;lcBuildFrame();setPane("list");lcLoadList()}})}
+function lcSend(){
+ var ta=$("lci");if(!ta||LC.busy||!LC.sel)return;var text=ta.value.trim(),img=LC.photo||"";if(!text&&!img)return;
+ var id=LC.sel,pid="pd"+(++LC.pendId),box=$("lcm");LC.busy=true;
+ var tp=$("lctyp");if(tp)tp.insertAdjacentHTML("beforebegin",'<div class="mrow out pend" id="'+pid+'"><div class="bb">'+(img?"[photo] ":"")+lcLink(esc(text))+'<span class="mt">'+ic("tick")+"</span></div></div>");
+ if(box)box.scrollTop=box.scrollHeight;
+ ta.value="";LC.draft[id]="";LC.photo="";lcPhotoUi();lcAutosize();
+ api("csend",{id:id,text:text,image:img}).then(function(){var e=$(pid);if(e)e.remove();LC.busy=false;return lcPull(true).then(lcLoadList)}).catch(function(e){var el=$(pid);if(el)el.remove();LC.busy=false;var t2=$("lci");if(t2){t2.value=text;LC.draft[id]=text;lcAutosize()}LC.photo=img;lcPhotoUi();bad(e)})}
+
+/* key panel inside the chat: the same things as the Keys tab, right next to the conversation */
+function lcKeyReload(){
+ var c=LC.chat;if(!c){lcKey();return}var k=c.license_key;if(!k){LC.kd=null;lcKey();return}
+ api("info",{license_key:k}).then(function(d){SKEW=d.now-Date.now();LC.kd={key:k,license:d.license,devices:d.devices};lcKey()}).catch(function(){LC.kd=null;lcKey()})}
+function lcOpts(sel){return(sel?'<option value="1d">1 day</option><option value="7d">7 days</option><option value="30d">30 days</option><option value="1h">1 hour</option><option value="6h">6 hours</option>':'<option value="1d">1 day</option><option value="7d">7 days</option><option value="30d">30 days</option><option value="1h">1 hour</option>')}
+function lcKey(){
+ var el=$("lcside");if(!el)return;var c=LC.chat;if(!c){el.innerHTML="";return}
+ var inf={};try{inf=JSON.parse(c.info||"{}")}catch(e){}
+ var h='<div class="ds" style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">Customer</b><span style="flex:1"></span><button class="bt sm ic" data-l="kclose" title="Hide">'+ic("x")+"</button></div>"
+ +'<div class="ds"><div class="facts"><div><span>Phone</span><b>'+esc(inf.model||"-")+"</b></div><div><span>Android / app</span><b>"+esc((inf.android||"-")+" / "+(inf.app||"-"))+"</b></div><div><span>Last error</span><b>"+esc(inf.code||inf.err||"-")+"</b></div><div><span>Chat started</span><b>"+esc(fmt(c.created_at))+'</b></div><div style="grid-column:span 2"><span>Device ID</span><b class="mono" style="font-size:11px;word-break:break-all">'+esc(c.device)+"</b></div></div></div>";
+ var k=c.license_key;
+ if(!k){
+  h+='<div class="ds"><h3>Key</h3><div class="m" style="margin-bottom:8px">No key is linked to this chat.</div><div class="kc"><input id="lk_link" placeholder="VID-XXXX-XXXX-XXXX-XXXX"><button class="bt" data-l="klink">Link</button></div></div>'
+  +'<div class="ds"><h3>New key for this customer</h3><div class="kc"><select id="lk_new">'+lcOpts(false)+'</select><button class="bt pri" data-l="knew">Create &amp; send</button></div></div>';
+  el.innerHTML=h;return}
+ var d=(LC.kd&&LC.kd.key==k)?LC.kd:null,l=d?d.license:find(k);
+ if(!l){h+='<div class="ds"><h3>Key</h3><a href="#" data-a="openkey" data-k="'+esc(k)+'" class="mono">'+esc(k)+'</a><div class="m" style="margin-top:6px">Loading key...</div></div>';el.innerHTML=h;return}
+ var s=status(l),n=now();
+ h+='<div class="ds"><h3>Key</h3><div class="row" style="justify-content:space-between"><a href="#" data-a="openkey" data-k="'+esc(k)+'" class="mono" style="font-weight:700">'+esc(k)+'</a><span class="st s-'+s[1]+'">'+s[0]+'</span></div>'
+ +'<div class="ks" style="margin-top:10px"><div><span>Expires</span><b>'+(l.expires?esc(fmt(l.expires)):(l.mins?"Starts at first login":"Never"))+'</b></div><div><span>Time left</span><b>'+(l.revoked?"Locked":l.expires?(l.expires>n?esc(left(l.expires-n)):"Ended"):l.mins?esc(dur(l.mins)):"Lifetime")+'</b></div><div><span>Phones</span><b>'+(l.devices!=null?l.devices:"-")+" / "+l.max+"</b></div></div></div>";
+ h+='<div class="ds"><h3>Phones on this key</h3>'+((d&&d.devices&&d.devices.length)?d.devices.map(function(x){return'<div class="dev"><div><div class="mono">'+esc(String(x.device).slice(0,12))+'...</div><div class="m">last seen '+ago(x.last_seen)+(x.device==c.device?" · this chat":"")+'</div></div><button class="bt sm bad" data-l="kdev" data-d="'+esc(x.device)+'">Sign out</button></div>'}).join(""):'<div class="m">'+(d?"No phones registered.":"Loading...")+"</div>")+"</div>";
+ h+='<div class="ds"><h3>Extend this key</h3><div class="kc"><select id="lk_ext">'+lcOpts(true)+'</select><button class="bt pri" data-l="kext">Extend &amp; send</button></div></div>'
+ +'<div class="ds"><h3>New key</h3><div class="kc"><select id="lk_new">'+lcOpts(false)+'</select><button class="bt" data-l="knew">Create &amp; send</button></div></div>'
+ +'<div class="ds"><h3>Actions</h3><div class="kx" style="margin-top:0"><button class="bt sm" data-l="kagain">Send key again</button><button class="bt sm" data-l="kauth">Authorize this phone</button><button class="bt sm" data-l="kreset">Reset phones</button>'+(l.revoked?'<button class="bt sm" data-l="krest">Restore key</button>':'<button class="bt sm bad" data-l="kexp">Expire now</button>')+'<button class="bt sm" data-a="openkey" data-k="'+esc(k)+'">Open key manager</button></div></div>';
+ el.innerHTML=h}
+function lcSay(text){return api("csend",{id:LC.chat.id,text:text})}
+function lcDone(msg){toast(msg);return load().then(function(){return lcKeyReload()}).then(function(){return lcPull(true)}).then(lcLoadList)}
+
+document.addEventListener("click",function(e){
+ var b=e.target.closest&&e.target.closest("[data-l]");if(!b)return;
+ var a=b.getAttribute("data-l"),c=LC.chat,k=c?c.license_key:"";
+ if(a=="sel"){lcSelect(b.getAttribute("data-id"));return}
+ if(a=="back"){LC.sel=null;lcBuildFrame();setPane("list");lcList();return}
+ if(a=="key"){if(window.innerWidth<=860){setPane("key");lcKey();return}LC.kopen=!LC.kopen;$("lcwrap").classList.toggle("kopen",LC.kopen);return}
+ if(a=="kclose"){if(window.innerWidth<=860){setPane("chat");return}LC.kopen=false;$("lcwrap").classList.remove("kopen");return}
+ if(a=="full"){lcFull(!LC.full);return}
+ if(a=="zoom"){lcZoom(b.getAttribute("data-m"));return}
+ if(a=="send"){lcSend();return}
+ if(a=="photo"){if(LC.photo){LC.photo="";lcPhotoUi()}else{var f=$("lcf");if(f)f.click()}return}
+ if(a=="quick"){LC.qopen=!LC.qopen;lcQuick();return}
+ if(a=="qr"){var ta=$("lci");if(ta){ta.value=CANNED[+b.getAttribute("data-i")][1];LC.draft[LC.sel]=ta.value;lcAutosize();ta.focus()}return}
+ if(a=="clearall"){if(!confirm("Delete ALL closed chats and their messages? This cannot be undone."))return;api("cclear-closed",{}).then(function(){if(lcCur()&&lcCur().status=="done"){LC.sel=null;lcBuildFrame();setPane("list")}toast("Closed chats cleared");return lcLoadList()}).catch(bad);return}
+ if(!c)return;
+ if(a=="done"){api("cdone",{id:c.id}).then(function(){toast("Chat closed. The next waiting customer is connected.");return lcPull(true).then(lcLoadList)}).catch(bad);return}
+ if(a=="reopen"){api("cdone",{id:c.id,reopen:true}).then(function(){return lcPull(true).then(lcLoadList)}).catch(bad);return}
+ if(a=="clear"){if(!confirm("Clear all messages of this chat? This cannot be undone."))return;api("cclear",{id:c.id}).then(function(){LC.msgs=[];LC.seen={};LC.last=0;lcBuildFrame();toast("Messages cleared");return lcPull(true).then(lcLoadList)}).catch(bad);return}
+ if(a=="del"){if(!confirm("Delete this chat and its messages?"))return;api("cdelete",{id:c.id}).then(function(){LC.sel=null;lcBuildFrame();setPane("list");return lcLoadList()}).catch(bad);return}
+ if(a=="klink"){var lk=$("lk_link").value.trim().toUpperCase();if(!lk)return;api("csetkey",{id:c.id,license_key:lk}).then(function(){LC.kfor="";toast("Key linked");return lcPull(true)}).catch(bad);return}
+ if(a=="kdev"){var dv=b.getAttribute("data-d");if(!confirm("Sign out this phone from the key?"))return;api("removedev",{license_key:k,device:dv}).then(function(){return lcDone("Phone signed out")}).catch(bad);return}
+ if(a=="kext"&&k){var se=$("lk_ext"),dd=splitDur(se.value),addTxt=se.options[se.selectedIndex].text;if(!confirm("Extend the key "+k+" by "+addTxt+" and send the details to this customer?"))return;var oldExp;api("info",{license_key:k}).then(function(d0){oldExp=d0.license.expires;return api("extend",{license_key:k,amount:dd.amount,unit:dd.unit})}).then(function(){return api("info",{license_key:k})}).then(function(d){SKEW=d.now-Date.now();return lcSay(keyMsg("Your Vidro key has been extended!",d.license,"",oldExp,addTxt,""))}).then(function(){return lcDone("Key extended and details sent in the chat")}).catch(bad);return}
+ if(a=="knew"){var sn=$("lk_new"),nd=splitDur(sn.value),nTxt=sn.options[sn.selectedIndex].text;if(!confirm("Create a new key ("+nTxt+") and send it in this chat?"))return;api("create",{amount:nd.amount,unit:nd.unit,count:1,max_devices:1,note:("Live chat "+c.id).slice(0,80)}).then(function(r){var nk=r.keys[0];return api("csetkey",{id:c.id,license_key:nk}).then(function(){return api("info",{license_key:nk})}).then(function(d){SKEW=d.now-Date.now();return lcSay(keyMsg("Here is your new Vidro key!",d.license,""))})}).then(function(){LC.kfor="";return lcDone("New key created and sent in the chat")}).catch(bad);return}
+ if(a=="kagain"&&k){api("info",{license_key:k}).then(function(d){SKEW=d.now-Date.now();return lcSay(keyMsg("Here is your Vidro key again.",d.license))}).then(function(){return lcDone("Key details sent in the chat")}).catch(bad);return}
+ if(a=="kauth"&&k){if(!confirm("Authorize this phone for "+k+"?\n\nIf the key already has its maximum phones, the oldest phone is removed.\nYou can undo it with Sign out."))return;api("authorize",{license_key:k,device:c.device}).then(function(){return lcSay("Your phone is approved. Open Vidro and tap Activate.")}).then(function(){return lcDone("Phone authorized and the customer was told")}).catch(bad);return}
+ if(a=="kreset"&&k){if(!confirm("Remove all phones from "+k+"? The next phone that activates becomes the new one."))return;api("reset",{license_key:k}).then(function(){return lcDone("Phones reset")}).catch(bad);return}
+ if(a=="kexp"&&k){if(!confirm("Expire the key "+k+" now? The app locks within about 2 minutes."))return;api("revoke",{license_key:k}).then(function(){return lcDone("Key expired")}).catch(bad);return}
+ if(a=="krest"&&k){api("restore",{license_key:k}).then(function(){return lcDone("Key restored")}).catch(bad);return}
+});
+document.addEventListener("input",function(e){var t=e.target;if(t.id!="lci")return;LC.draft[LC.sel]=t.value;lcAutosize();var n=Date.now();if(t.value&&LC.chat&&n-LC.typingAt>3000){LC.typingAt=n;api("ctyping",{id:LC.chat.id}).catch(function(){})}});
+document.addEventListener("keydown",function(e){
+ if(e.key=="Escape"&&LC.full&&VIEW=="live"){lcFull(false);return}
+ if(e.key=="Enter"&&!e.shiftKey&&e.target&&e.target.id=="lci"){e.preventDefault();lcSend()}});
+document.addEventListener("change",function(e){var c=e.target;
+ if(c.id=="lcf"){if(c.files&&c.files[0])shrinkPhoto(c.files[0]).then(function(b){LC.photo=b;lcPhotoUi();toast("Photo added - press send")}).catch(function(){toast("Could not read this photo")});c.value="";return}
+ if(c.id=="lcmax"){api("setsettings",{lc_max:c.value}).then(function(){toast("Live chats at once: "+c.value);return lcLoadList()}).catch(bad);return}
+ if(c.id=="tkmax"){api("setsettings",{tk_max:c.value}).then(function(){toast("Tickets handled at once: "+c.value);return loadTickets()}).catch(bad)}});
+document.addEventListener("click",function(e){var f=e.target.closest&&e.target.closest("[data-lf]");if(f){LC.filter=f.getAttribute("data-lf");lcList()}});
+setInterval(function(){if(VIEW!="live"||$("app").hidden||document.hidden)return;LC.tick++;if(LC.tick%2==0)lcLoadList();if(LC.sel)lcPull(true)},2500);
 
 /* ---------- phone reset tool ---------- */
 function showCustomer(d,dv,code){var l=d.license,s=status(l),reg=dv&&d.devices&&d.devices.some(function(x){return x.device==dv});
@@ -1481,7 +2140,7 @@ if(e.target.id=="veil"){closeKey();return}
 var b=e.target.closest&&e.target.closest("[data-a]");if(!b)return;
 var a=b.getAttribute("data-a"),k=b.getAttribute("data-k"),t=b.getAttribute("data-t");
 if(a=="chk")return;
-if(a=="refresh"){load();if(VIEW=="support")loadTickets();if(VIEW=="devices")loadDeviceLogs();if(VIEW=="free")loadFree();return}
+if(a=="refresh"){load();if(VIEW=="support")loadTickets();if(VIEW=="live")lcLoadList();if(VIEW=="devices")loadDeviceLogs();if(VIEW=="free")loadFree();return}
 if(a=="devrefresh"){loadDeviceLogs();return}
 if(a=="freerefresh"){loadFree();return}
 if(a=="freesave"){api("free-set",{free_enabled:$("fe").value,free_ads:$("fads").value,free_cap:$("fcap").value,free_min_sec:$("fmin").value,free_minutes:$("fdur").value,free_game_id:$("fgid").value,free_placement:$("fpl").value,free_test:$("ftest").value}).then(function(){toast("Saved");loadFree()}).catch(bad);return}
@@ -1494,7 +2153,7 @@ if(a=="setpw"){var np=$("npw").value;if(np.length<6){toast("Use at least 6 chara
 if(a=="logout"){try{sessionStorage.removeItem("pw");localStorage.removeItem("pwr")}catch(x){}PW="";$("pw").value="";closeKey();showApp(false);return}
 if(a=="copy"||a=="copyall"){copy(k);return}
 if(a=="export"){exportCsv();return}
-if(a=="stat"){var f=b.getAttribute("data-f");if(f=="support"){go("support");return}TAB=f;go("keys");return}
+if(a=="stat"){var f=b.getAttribute("data-f");if(f=="support"||f=="live"){go(f);return}TAB=f;go("keys");return}
 if(a=="quick"){var q=QUICK[b.getAttribute("data-i")];makeKeys({note:"",amount:q[1]||1,unit:q[2],max_devices:1,count:1},$("qres"));return}
 if(a=="openkey"){e.preventDefault();openKey(k);return}
 if(a=="closekey"){closeKey();return}
@@ -1558,7 +2217,7 @@ $("pw").onkeydown=function(e){if(e.key=="Enter")$("go").onclick()};
 try{var th=localStorage.getItem("theme");if(th)document.documentElement.setAttribute("data-theme",th)}catch(e){}
 hint();
 if(PW)load();
-setInterval(poll,30000);
+setInterval(poll,8000);
 setInterval(function(){if($("app").hidden||document.hidden)return;if(VIEW=="keys"&&document.activeElement.tagName!="SELECT")drawKeys();if(VIEW=="dash")drawDash();drawDrawerLive()},10000);
 setInterval(function(){if(!$("app").hidden&&!document.hidden&&(VIEW=="keys"||VIEW=="dash"||VIEW=="devices"))load()},60000);
 </script></body></html>`;
