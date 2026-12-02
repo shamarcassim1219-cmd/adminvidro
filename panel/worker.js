@@ -297,7 +297,13 @@ async function supportThread(req, env) {
   const t = await first(env.DB, "SELECT id, status, category, created_at FROM tickets WHERE device = ? ORDER BY created_at DESC LIMIT 1", dev);
   if (!t) return J({ ok: true, ticket: null, messages: [] });
   const { results } = await env.DB.prepare("SELECT id, sender, text, created_at, (image != '') AS img FROM messages WHERE ticket_id = ? ORDER BY id LIMIT 200").bind(t.id).all();
-  return J({ ok: true, ticket: t, messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, t: m.created_at, img: !!m.img })) });
+  // live chat queue: open requests are served oldest first, one at a time
+  let queuePos = 0;
+  if (t.status === "open") {
+    const ahead = await first(env.DB, "SELECT COUNT(*) AS n FROM tickets WHERE status = 'open' AND (created_at < ? OR (created_at = ? AND id < ?))", t.created_at, t.created_at, t.id);
+    queuePos = (ahead ? ahead.n : 0) + 1;
+  }
+  return J({ ok: true, queue_pos: queuePos, ticket: t, messages: results.map((m) => ({ id: m.id, sender: m.sender, text: m.text, t: m.created_at, img: !!m.img })) });
 }
 
 // one photo of this phone's own conversation (support photos shown inside the app)
@@ -1231,7 +1237,7 @@ textarea{min-height:56px}
 
 <section id="v-support" hidden>
 <div class="sup" id="supwrap">
-<div class="pn" id="tlistp"><h2>Requests <span class="sp"></span><span class="seg"><button data-tf="open" class="on">Open</button><button data-tf="done">Closed</button><button data-tf="all">All</button></span></h2>
+<div class="pn" id="tlistp"><h2>Live chat queue <span class="sp"></span><span class="seg"><button data-tf="open" class="on">Open</button><button data-tf="done">Closed</button><button data-tf="all">All</button></span></h2>
 <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--ln)"><button class="bt sm" data-a="alerts">Turn on alerts</button><button class="bt sm" data-a="trefresh">Refresh</button><button class="bt sm bad" data-a="tclearall" title="Delete all closed requests and their messages">Clear all closed</button></div>
 <div class="tl" id="tl"></div></div>
 <div class="pn" id="tpane"><div class="empty" style="margin:auto">Pick a request on the left.</div></div>
@@ -1277,11 +1283,11 @@ textarea{min-height:56px}
 var PW=sessionStorage.getItem("pw")||(function(){try{return localStorage.getItem("pwr")||""}catch(e){return ""}})(),ALL=[],SKEW=0,VIEW="dash",TAB="all",SORT="new",SEL={},DK=null,DINFO=null,ACT=[],DEVLOG=[],FREE=null,TK=[],MS=[],TSEL=null,TF="open",TT="chat",LASTMSG=null,DRAFT={},OPENN=0;
 var PRESETS=[["1 min",1,"minute"],["5 min",5,"minute"],["30 min",30,"minute"],["1 hour",1,"hour"],["6 hours",6,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["90 days",90,"day"],["1 year",365,"day"],["Lifetime",0,"lifetime"]];
 var QUICK=[["1 min test",1,"minute"],["1 hour",1,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["Lifetime",0,"lifetime"]];
-var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["support","Support","chat"],["reset","Phone reset","phone"]];
-var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["support","Support","chat"],["more","More","more"]];
-var MORE=[["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
+var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["support","Live chat","chat"],["reset","Phone reset","phone"]];
+var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["more","More","more"]];
+var MORE=[["support","Live chat","Customers wait in a queue, you chat with one at a time","chat"],["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
 function inMore(v){return v=="more"||MORE.some(function(m){return m[0]==v})}
-var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Support",reset:"Phone reset"};
+var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Live chat",reset:"Phone reset"};
 var CATN={device:"Changed or reset phone",key:"Key not working",renew:"Key expired or renew",payment:"Payment or buying a key",other:"Other"};
 var CANNED=[["Phone approved","Your phone is approved. Open Vidro and tap Activate."],["Send screenshot","Please send a screenshot of what you see on the screen."],["Key extended","Your key was extended. Open Vidro so it can refresh."],["Payment info","Thanks! Please send your payment receipt and I will send your key."],["Closing","Thanks for contacting us. Closing this request, write again any time."]];
 
@@ -1319,13 +1325,13 @@ function drawAll(){drawNav();drawDash();drawKeys();drawDeviceLogs();drawDrawerLi
 
 /* ---------- navigation ---------- */
 function go(v){VIEW=v;["dash","keys","devices","free","new","support","reset","more"].forEach(function(x){$("v-"+x).hidden=x!=v});$("vt").textContent=TITLES[v];drawNav();if(v=="more")drawMore();if(v=="support")loadTickets();if(v=="dash"){drawDash();loadActivity()}if(v=="keys")drawKeys();if(v=="devices")loadDeviceLogs();if(v=="free")loadFree();if(v=="new")hint();window.scrollTo(0,0)}
-function drawMore(){$("mgrid").innerHTML=MORE.map(function(m){return'<button class="mc" data-v="'+m[0]+'"><span class="mi">'+ic(m[3])+'</span><b>'+m[1]+'</b><span class="m">'+m[2]+"</span></button>"}).join("")}
-function drawNav(){var h="",t="";NAV.forEach(function(n){var b=n[0]=="support"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"";h+='<button class="nv'+(VIEW==n[0]?" on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>";});TABS.forEach(function(n){var b=n[0]=="support"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"",on=n[0]=="more"?inMore(VIEW):VIEW==n[0];t+='<button class="'+(on?"on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>"});$("nav").innerHTML=h;$("tabbar").innerHTML=t;document.title=(OPENN?"("+OPENN+") ":"")+"Vidro admin"}
+function drawMore(){$("mgrid").innerHTML=MORE.map(function(m){return'<button class="mc" data-v="'+m[0]+'"><span class="mi">'+ic(m[3])+'</span><b>'+m[1]+(m[0]=="support"&&OPENN?' <span class="bdg" style="position:static;margin-left:6px">'+OPENN+"</span>":"")+'</b><span class="m">'+m[2]+"</span></button>"}).join("")}
+function drawNav(){var h="",t="";NAV.forEach(function(n){var b=n[0]=="support"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"";h+='<button class="nv'+(VIEW==n[0]?" on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>";});TABS.forEach(function(n){var b=n[0]=="more"&&OPENN?'<span class="bdg">'+OPENN+"</span>":"",on=n[0]=="more"?inMore(VIEW):VIEW==n[0];t+='<button class="'+(on?"on":"")+'" data-v="'+n[0]+'">'+ic(n[2])+n[1]+b+"</button>"});$("nav").innerHTML=h;$("tabbar").innerHTML=t;document.title=(OPENN?"("+OPENN+") ":"")+"Vidro admin"}
 
 /* ---------- dashboard ---------- */
 function drawDash(){var c={total:ALL.length,active:0,unused:0,expired:0,soon:0,online:0};var n=now(),soon=[];
 ALL.forEach(function(l){var g=group(l);c[g]++;if(online(l))c.online++;if(!l.revoked&&l.expires&&l.expires>n&&l.expires-n<86400000){c.soon++;soon.push(l)}});
-var S=[["Total keys",c.total,"all","var(--pri)"],["Active",c.active,"active","var(--ok)"],["Unused",c.unused,"unused","var(--un)"],["Ending in 24h",c.soon,"soon","var(--wn)"],["Expired",c.expired,"expired","var(--bd)"],["Phones online",c.online,"online","var(--pri2)"],["Support waiting",OPENN,"support","var(--bd)"]];
+var S=[["Total keys",c.total,"all","var(--pri)"],["Active",c.active,"active","var(--ok)"],["Unused",c.unused,"unused","var(--un)"],["Ending in 24h",c.soon,"soon","var(--wn)"],["Expired",c.expired,"expired","var(--bd)"],["Phones online",c.online,"online","var(--pri2)"],["Live chat waiting",OPENN,"support","var(--bd)"]];
 $("stats").innerHTML=S.map(function(s){return'<div class="pn stat" style="--c:'+s[3]+'" data-a="stat" data-f="'+s[2]+'"><b>'+s[1]+"</b><span>"+s[0]+"</span></div>"}).join("");
 $("quick").innerHTML=QUICK.map(function(q,i){return'<button class="bt" data-a="quick" data-i="'+i+'">'+ic("plus")+q[0]+"</button>"}).join("");
 soon.sort(function(a,b){return a.expires-b.expires});
@@ -1410,7 +1416,7 @@ function makeKeys(body,target){return api("create",body).then(function(d){var mi
 
 /* ---------- support ---------- */
 function badge(n){OPENN=n;drawNav();if(VIEW=="dash")drawDash()}
-function ping(){toast("New support message");try{navigator.vibrate&&navigator.vibrate(200)}catch(e){}try{var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();setTimeout(function(){o.stop()},180)}catch(e){}try{if(window.Notification&&Notification.permission=="granted")new Notification("Vidro support","New support message")}catch(e){}}
+function ping(){toast("New live chat message");try{navigator.vibrate&&navigator.vibrate(200)}catch(e){}try{var A=window.AudioContext||window.webkitAudioContext,a=new A(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();setTimeout(function(){o.stop()},180)}catch(e){}try{if(window.Notification&&Notification.permission=="granted")new Notification("Vidro live chat","New live chat message")}catch(e){}}
 function poll(){if(!PW||$("app").hidden)return;api("tcount").then(function(d){if(LASTMSG!==null&&d.last>LASTMSG){ping();if(VIEW=="support")loadTickets()}LASTMSG=d.last;badge(d.open)}).catch(function(){})}
 function loadTickets(){return api("tickets").then(function(d){SKEW=d.now-Date.now();TK=d.tickets;MS=d.messages;LASTMSG=d.last;badge(d.open);drawSupport()}).catch(bad)}
 function tstate(t){var ms=MS.filter(function(m){return m.ticket_id==t.id&&m.sender!="sys"}),last=ms.length?ms[ms.length-1]:null;return{ms:ms,last:last,open:t.status=="open",wait:t.status=="open"&&last&&last.sender=="user"}}
@@ -1419,16 +1425,17 @@ function kdevHtml(k){var d=KDEVC[k];if(!d)return'<div class="m">Loading...</div>
 function kdevLoad(t){var k=t.license_key;api("info",{license_key:k}).then(function(d){SKEW=d.now-Date.now();KDEVC[k]=d.devices;var e=$("kdev_"+t.id);if(e)e.innerHTML=kdevHtml(k)}).catch(function(){})}
 function drawSupport(){var keepR=TSEL&&$("r_"+TSEL)?$("r_"+TSEL).value:null;if(keepR!==null)DRAFT[TSEL]=keepR;
 var list=TK.filter(function(t){return TF=="all"||(TF=="open"?t.status=="open":t.status!="open")}),h="";
-list.forEach(function(t){var s=tstate(t),c=!s.open?"var(--ok)":s.wait?"var(--wn)":"var(--un)",lm=s.last;h+='<button class="ti'+(TSEL==t.id?" on":"")+'" data-a="tsel" data-t="'+esc(t.id)+'"><b><span class="dot" style="--c:'+c+'"></span>'+esc(CATN[t.category]||t.category)+'<span class="m" style="margin-left:auto;font-weight:400">'+ago(t.created_at)+'</span></b><div class="pv">'+(t.license_key?esc(t.license_key)+" · ":"")+esc(lm?lm.text||"[photo]":t.message)+"</div></button>"});
+if(TF=="open"){list.sort(function(a,b){return a.created_at-b.created_at||(a.id<b.id?-1:1)});TSEL=list.length?list[0].id:null}
+list.forEach(function(t,qi){var s=tstate(t),c=!s.open?"var(--ok)":s.wait?"var(--wn)":"var(--un)",lm=s.last,wt=TF=="open"&&qi>0;h+='<button class="ti'+(TSEL==t.id?" on":"")+'"'+(wt?' style="opacity:.55;cursor:default"':' data-a="tsel" data-t="'+esc(t.id)+'"')+'>'+(TF=="open"?'<span class="m" style="font-weight:700">'+(qi==0?"Now chatting":"Waiting #"+(qi+1))+"</span>":"")+'<b><span class="dot" style="--c:'+c+'"></span>'+esc(CATN[t.category]||t.category)+'<span class="m" style="margin-left:auto;font-weight:400">'+ago(t.created_at)+'</span></b><div class="pv">'+(t.license_key?esc(t.license_key)+" · ":"")+esc(lm?lm.text||"[photo]":t.message)+"</div></button>"});
 $("tl").innerHTML=h||'<div class="empty">No '+(TF=="all"?"":TF=="open"?"open ":"closed ")+"requests.</div>";
 Array.prototype.forEach.call(document.querySelectorAll("[data-tf]"),function(b){b.className=b.getAttribute("data-tf")==TF?"on":""});
 var t=TK.filter(function(x){return x.id==TSEL})[0];$("supwrap").className="sup"+(t?" thr":"");
-if(!t){$("tpane").innerHTML='<div class="empty" style="margin:auto">Pick a request on the left.</div>';return}
+if(!t){$("tpane").innerHTML='<div class="empty" style="margin:auto">'+(TF=="open"?"No customers waiting. The next live chat appears here.":"Pick a request on the left.")+"</div>";return}
 var s=tstate(t),inf={};try{inf=JSON.parse(t.info||"{}")}catch(e){}var w=wa(t.contact),id=esc(t.id);
 var meta=[inf.model,inf.android?"Android "+inf.android:"",inf.app?"app "+inf.app:"",inf.code?"error: "+inf.code:"",inf.req?"request "+inf.req:""].filter(Boolean).join(", ");
 var ch=MS.filter(function(m){return m.ticket_id==t.id}).map(function(m){if(m.sender=="sys")return'<div class="sys">'+esc(m.text)+"</div>";return'<div class="bub '+m.sender+'">'+esc(m.text)+(m.img?'<div style="margin-top:6px"><button class="bt sm" data-a="timg" data-m="'+m.id+'">View photo</button><div id="im_'+m.id+'"></div></div>':"")+"<small>"+ago(m.created_at)+"</small></div>"}).join("");
 var kl=t.license_key?ALL.filter(function(l){return l.key==t.license_key})[0]:null,tt=(s.open&&TT=="key")?"key":"chat";
-var p='<div class="th"><div class="row"><button class="bt sm back" data-a="tback">'+ic("back")+'Back</button><b style="font-size:15px">'+esc(CATN[t.category]||t.category)+'</b><span class="st s-'+(!s.open?"ok":s.wait?"wn":"un")+'">'+(!s.open?"Closed":s.wait?"Waiting for you":"Replied")+'</span></div>'
+var p='<div class="th"><div class="row">'+(TF=="open"?"":'<button class="bt sm back" data-a="tback">'+ic("back")+'Back</button>')+'<b style="font-size:15px">'+esc(CATN[t.category]||t.category)+'</b>'+(TF=="open"?'<span class="m">· '+(list.length-1)+' waiting after this chat</span>':"")+'<span class="st s-'+(!s.open?"ok":s.wait?"wn":"un")+'">'+(!s.open?"Closed":s.wait?"Waiting for you":"Replied")+'</span></div>'
 +'<div class="m" style="margin-top:6px">'+(t.license_key?'<a href="#" data-a="openkey" data-k="'+esc(t.license_key)+'" class="mono">'+esc(t.license_key)+"</a>":"no key")+(t.contact?" · "+esc(t.contact)+(w?' · <a href="'+w+'" target="_blank" rel="noopener">WhatsApp</a>':""):"")+(meta?"<br>"+esc(meta):"")+"</div>"
 +(s.open?'<div class="tt"><button data-tt="chat" class="'+(tt=="chat"?"on":"")+'">'+ic("chat")+'Chat</button><button data-tt="key" class="'+(tt=="key"?"on":"")+'">'+ic("keys")+'Key</button></div>':"")+"</div>";
 if(tt=="key"){var kt='';
