@@ -439,6 +439,13 @@ async function agentOnline(DB) {
   const r = await first(DB, "SELECT v FROM settings WHERE k = 'lc_agent_seen'");
   return !!r && Date.now() - (parseInt(r.v, 10) || 0) < 45000;
 }
+// Live chat switch in the admin panel (lc_on, default ON). Customers can write ONLY while it is ON and the admin panel is open; otherwise the app just shows "Closed".
+async function lcEnabled(DB) {
+  const r = await first(DB, "SELECT v FROM settings WHERE k = 'lc_on'");
+  return !(r && String(r.v) === "0");
+}
+async function lcOpen(DB) { return (await lcEnabled(DB)) && (await agentOnline(DB)); }
+const LC_CLOSED = { ok: false, code: "off", error: "Live chat is closed right now." };
 async function lcSys(DB, id, text, now) {
   await run(DB, "INSERT INTO lc_messages (chat_id, sender, text, created_at) VALUES (?, 'sys', ?, ?)", id, text, now || Date.now());
 }
@@ -480,6 +487,7 @@ async function chatStart(req, env, ctx) {
   const dev = String((b && b.device) || "").slice(0, 80);
   if (!dev) return J({ ok: false, error: "Missing device" }, 400);
   await ensureSchema(DB);
+  if (!(await lcOpen(DB))) return J(LC_CLOSED);
   const text = String(b.text || "").trim().slice(0, 1000);
   const img = cleanImg(b.image);
   if (!text && !img) return J({ ok: false, error: "Write a message first." });
@@ -512,6 +520,7 @@ async function chatSend(req, env, ctx) {
   const dev = String((b && b.device) || "").slice(0, 80);
   if (!dev) return J({ ok: false, error: "Bad request" }, 400);
   await ensureSchema(DB);
+  if (!(await lcOpen(DB))) return J(LC_CLOSED);
   const text = String(b.text || "").trim().slice(0, 1000);
   const img = cleanImg(b.image);
   if (!text && !img) return J({ ok: false, error: "Write a message first." });
@@ -535,7 +544,8 @@ async function chatPoll(req, env) {
   const since = parseInt(b.since, 10) || 0;
   const c = await first(DB, "SELECT * FROM lc_chats WHERE device = ? ORDER BY created_at DESC LIMIT 1", dev);
   const online = await agentOnline(DB);
-  if (!c) return J({ ok: true, chat: null, agent_online: online, messages: [] });
+  const open = online && (await lcEnabled(DB));
+  if (!c) return J({ ok: true, chat: null, agent_online: online, open, messages: [] });
   const now = Date.now();
   if (c.status !== "done") {
     if (c.status === "wait") await lcPromote(DB); // self-heal: a free slot is never left unused
@@ -553,7 +563,7 @@ async function chatPoll(req, env) {
   if (am && am.n > (cur.user_read || 0)) await run(DB, "UPDATE lc_chats SET user_read = ? WHERE id = ?", am.n, c.id);
   const q = await lcQueue(DB, cur);
   return J({
-    ok: true, now, agent_online: online,
+    ok: true, now, agent_online: online, open,
     chat: { id: cur.id, status: cur.status, created_at: cur.created_at },
     queue_pos: q.pos, eta_min: q.eta,
     agent_typing: cur.status !== "done" && (cur.admin_typing || 0) > now - 5000,
@@ -604,7 +614,7 @@ async function adminChatList(DB) {
     "COALESCE((SELECT created_at FROM lc_messages m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1), c.created_at) AS last_at, " +
     "(SELECT COUNT(*) FROM lc_messages m WHERE m.chat_id = c.id AND m.sender = 'user' AND m.id > c.admin_read) AS unread " +
     "FROM lc_chats c ORDER BY c.created_at DESC LIMIT 150").all();
-  return { now: Date.now(), chats: results, lc_max: await lcMax(DB), avg_min: await avgMin(DB, "lc_chats", 8), agent_online: true };
+  return { now: Date.now(), chats: results, lc_on: await lcEnabled(DB), lc_max: await lcMax(DB), avg_min: await avgMin(DB, "lc_chats", 8), agent_online: true };
 }
 async function adminChat(DB, b) {
   const id = String(b.id || "");
@@ -890,9 +900,10 @@ async function admin(op, req, env) {
       await run(DB, "DELETE FROM tickets WHERE id = ?", String(b.id || ""));
       await promoteTickets(DB);
       return done();
-    case "settings": return J({ tk_max: await tkMax(DB), lc_max: await lcMax(DB) });
+    case "settings": return J({ tk_max: await tkMax(DB), lc_max: await lcMax(DB), lc_on: await lcEnabled(DB) });
     case "setsettings": {
       if (b.tk_max != null) { const n = parseInt(b.tk_max, 10); if (!(n >= 1 && n <= 20)) return J({ error: "Tickets at once: 1 to 20" }, 400); await setSetting(DB, "tk_max", n); }
+      if (b.lc_on != null) await setSetting(DB, "lc_on", (b.lc_on === true || b.lc_on === 1 || b.lc_on === "1") ? 1 : 0);
       if (b.lc_max != null) { const n = parseInt(b.lc_max, 10); if (!(n >= 1 && n <= 30)) return J({ error: "Chats at once: 1 to 30" }, 400); await setSetting(DB, "lc_max", n); }
       await promoteTickets(DB); await lcPromote(DB);
       return J({ ok: true, tk_max: await tkMax(DB), lc_max: await lcMax(DB) });
@@ -1717,7 +1728,7 @@ textarea{min-height:56px}
 <div class="lc kopen" id="lcwrap" data-pane="list">
 <div class="lcl" id="lclist">
 <div class="lcl-h">Live chat <span style="flex:1"></span><span class="seg"><button data-lf="active" class="on">Active</button><button data-lf="done">Closed</button><button data-lf="all">All</button></span><button class="bt sm ic" data-l="full" id="lcfullb2" title="Full view"><svg class="i"><use href="#i-full"/></svg></button></div>
-<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
+<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:6px;width:100%;margin-bottom:6px"><input type="checkbox" id="lcon" checked> Live chat open (OFF = customers see "Closed" and cannot write)</label><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
 <div class="tl" id="lcl"></div></div>
 <div class="lcmain" id="lcmain"><div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div></div>
 <div class="lcs" id="lcside"></div>
@@ -1968,7 +1979,7 @@ function lcLoadList(){return api("clist").then(function(d){
  var tot=0;d.chats.forEach(function(c){if(c.status!="done"&&(c.id!=LC.sel||document.hidden))tot+=c.unread});
  if(LC.prevUnread!==null&&tot>LC.prevUnread)ping("New live chat message");LC.prevUnread=tot;
  var u=0;d.chats.forEach(function(c){if(c.status!="done"&&c.unread)u++});LCN=u;drawNav();
- var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);
+ var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);var lo=$("lcon");if(lo&&document.activeElement!==lo)lo.checked=d.lc_on!==false;
  lcList();lcHead()}).catch(function(){})}
 function lcList(){
  var q=lcQueueInfo(),L=LC.list.filter(function(c){var act=c.status!="done";return LC.filter=="all"||(LC.filter=="active"?act:!act)});
@@ -2113,6 +2124,7 @@ document.addEventListener("keydown",function(e){
  if(e.key=="Enter"&&!e.shiftKey&&e.target&&e.target.id=="lci"){e.preventDefault();lcSend()}});
 document.addEventListener("change",function(e){var c=e.target;
  if(c.id=="lcf"){if(c.files&&c.files[0])shrinkPhoto(c.files[0]).then(function(b){LC.photo=b;lcPhotoUi();toast("Photo added - press send")}).catch(function(){toast("Could not read this photo")});c.value="";return}
+ if(c.id=="lcon"){api("setsettings",{lc_on:c.checked?1:0}).then(function(){toast(c.checked?"Live chat is OPEN":"Live chat is CLOSED for customers")}).catch(function(x){c.checked=!c.checked;bad(x)});return}
  if(c.id=="lcmax"){api("setsettings",{lc_max:c.value}).then(function(){toast("Live chats at once: "+c.value);return lcLoadList()}).catch(bad);return}
  if(c.id=="tkmax"){api("setsettings",{tk_max:c.value}).then(function(){toast("Tickets handled at once: "+c.value);return loadTickets()}).catch(bad)}});
 document.addEventListener("click",function(e){var f=e.target.closest&&e.target.closest("[data-lf]");if(f){LC.filter=f.getAttribute("data-lf");lcList()}});

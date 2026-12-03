@@ -437,7 +437,7 @@ textarea{min-height:56px}
 <div class="lc kopen" id="lcwrap" data-pane="list">
 <div class="lcl" id="lclist">
 <div class="lcl-h">Live chat <span style="flex:1"></span><span class="seg"><button data-lf="active" class="on">Active</button><button data-lf="done">Closed</button><button data-lf="all">All</button></span><button class="bt sm ic" data-l="full" id="lcfullb2" title="Full view"><svg class="i"><use href="#i-full"/></svg></button></div>
-<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
+<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:6px;width:100%;margin-bottom:6px"><input type="checkbox" id="lcon" checked> Live chat open (OFF = customers see "Closed" and cannot write)</label><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
 <div class="tl" id="lcl"></div></div>
 <div class="lcmain" id="lcmain"><div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div></div>
 <div class="lcs" id="lcside"></div>
@@ -688,7 +688,7 @@ function lcLoadList(){return api("clist").then(function(d){
  var tot=0;d.chats.forEach(function(c){if(c.status!="done"&&(c.id!=LC.sel||document.hidden))tot+=c.unread});
  if(LC.prevUnread!==null&&tot>LC.prevUnread)ping("New live chat message");LC.prevUnread=tot;
  var u=0;d.chats.forEach(function(c){if(c.status!="done"&&c.unread)u++});LCN=u;drawNav();
- var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);
+ var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);var lo=$("lcon");if(lo&&document.activeElement!==lo)lo.checked=d.lc_on!==false;
  lcList();lcHead()}).catch(function(){})}
 function lcList(){
  var q=lcQueueInfo(),L=LC.list.filter(function(c){var act=c.status!="done";return LC.filter=="all"||(LC.filter=="active"?act:!act)});
@@ -833,6 +833,7 @@ document.addEventListener("keydown",function(e){
  if(e.key=="Enter"&&!e.shiftKey&&e.target&&e.target.id=="lci"){e.preventDefault();lcSend()}});
 document.addEventListener("change",function(e){var c=e.target;
  if(c.id=="lcf"){if(c.files&&c.files[0])shrinkPhoto(c.files[0]).then(function(b){LC.photo=b;lcPhotoUi();toast("Photo added - press send")}).catch(function(){toast("Could not read this photo")});c.value="";return}
+ if(c.id=="lcon"){api("setsettings",{lc_on:c.checked?1:0}).then(function(){toast(c.checked?"Live chat is OPEN":"Live chat is CLOSED for customers")}).catch(function(x){c.checked=!c.checked;bad(x)});return}
  if(c.id=="lcmax"){api("setsettings",{lc_max:c.value}).then(function(){toast("Live chats at once: "+c.value);return lcLoadList()}).catch(bad);return}
  if(c.id=="tkmax"){api("setsettings",{tk_max:c.value}).then(function(){toast("Tickets handled at once: "+c.value);return loadTickets()}).catch(bad)}});
 document.addEventListener("click",function(e){var f=e.target.closest&&e.target.closest("[data-lf]");if(f){LC.filter=f.getAttribute("data-lf");lcList()}});
