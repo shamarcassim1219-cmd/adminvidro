@@ -343,6 +343,60 @@ textarea{min-height:56px}
  .lcm{padding:8px 10px}
  .bb{max-width:86%}
 }
+
+/* ===== v8: Support (live chat) redesign, app palette ===== */
+:root{--lcbg:#eef2ee;--lcdot:rgba(24,33,30,.045);--lcout:#3D8062;--lcouttx:#fff;--lcin:#fff;--lcintx:#18211E}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--lcbg:#101715;--lcdot:rgba(255,255,255,.035);--lcout:#2f6b52;--lcouttx:#f2fff8;--lcin:#1D2924;--lcintx:#EDF1EA}}
+:root[data-theme=dark]{--lcbg:#101715;--lcdot:rgba(255,255,255,.035);--lcout:#2f6b52;--lcouttx:#f2fff8;--lcin:#1D2924;--lcintx:#EDF1EA}
+.lc{border-radius:16px;box-shadow:var(--sh)}
+.lcl-h{padding:14px 14px 8px;border-bottom:0}
+.lcl-ti{font-size:18px;font-weight:800;letter-spacing:-.02em}
+.lcsw{padding:4px 12px 10px}
+.swt{display:flex;align-items:center;gap:12px;background:var(--soft);border:1px solid var(--ln);border-radius:14px;padding:10px 12px;cursor:pointer;margin:0;position:relative}
+.swt input{position:absolute;opacity:0;width:0;height:0}
+.sw{flex:none;position:relative;width:42px;height:24px;border-radius:99px;background:var(--un);transition:background .25s}
+.sw:after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .25s cubic-bezier(.22,1,.36,1)}
+.swt input:checked+.sw{background:var(--pri2)}
+.swt input:checked+.sw:after{transform:translateX(18px)}
+.swt input:focus-visible+.sw{outline:2px solid var(--pri);outline-offset:2px}
+.swl{display:flex;flex-direction:column;line-height:1.25}
+.swl b{font-size:13.5px;color:var(--tx)}
+.swl small{font-size:11.5px;color:var(--mut);font-weight:500}
+.lcl-t{padding:4px 12px 8px;border-bottom:0}
+.lcl-t2{display:flex;align-items:center;gap:6px;padding:0 12px 10px;border-bottom:1px solid var(--ln)}
+.lcl-t2 label{display:inline-flex;align-items:center;gap:6px;margin:0}
+.lcl-t2 select{padding:3px 6px;font-size:12px}
+.seg{display:inline-flex;background:var(--soft);border-radius:10px;padding:3px;gap:2px}
+.seg button{border:0;background:none;padding:5px 11px;border-radius:8px;font-size:12px;font-weight:700;color:var(--mut);cursor:pointer}
+.seg button.on{background:var(--pn);color:var(--tx);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.lci{margin:0;padding:11px 14px;gap:12px;border-bottom:1px solid var(--ln);position:relative;transition:background .15s}
+.lci.on{background:var(--soft)}
+.lci.on:before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--pri2)}
+.av{width:42px;height:42px;font-size:16px;background:linear-gradient(145deg,var(--pri),var(--pri2))!important}
+.lt b{font-size:14px}
+.ub{background:var(--pri2);box-shadow:0 0 0 3px rgba(61,128,98,.18)}
+.lt2{display:inline-block;margin-top:3px;padding:1px 8px;border-radius:99px;background:rgba(207,134,11,.14)}
+.lt2.lcd{background:var(--soft)}
+.lch{padding:10px 14px;gap:10px}
+.lcht b{font-size:15px}
+.lcm{padding:14px 7%}
+.bb{padding:8px 12px 6px;border-radius:16px;font-size:14px;box-shadow:0 1px 2px rgba(16,24,40,.08)}
+.in .bb{border-top-left-radius:5px;border:1px solid var(--ln)}
+.out .bb{border-top-right-radius:5px}
+.mrow{animation:mIn .28s cubic-bezier(.22,1,.36,1)}
+@keyframes mIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.dsep span{background:var(--pn);border:1px solid var(--ln);box-shadow:none;font-weight:600}
+.lcc{padding:10px 12px;gap:8px;align-items:flex-end}
+.lcc textarea{border-radius:22px;padding:10px 16px;background:var(--in)}
+.lcsend{width:42px;height:42px;box-shadow:0 4px 12px rgba(61,128,98,.35);transition:transform .15s}
+.lcsend:active{transform:scale(.92)}
+.lcempty{font-size:15px}
+.lcempty .m{display:block;margin-top:6px}
+.lcl-t2 label{white-space:nowrap}
+.lch .lbl2{display:none}
+.lch .bt.sm{padding:6px 8px}
+@media(max-width:860px){#lcfullb{display:none}.lcht{flex:1}.lch .sp{display:none}}
+@media(prefers-reduced-motion:reduce){.mrow{animation:none}.sw,.sw:after{transition:none}}
 </style></head><body>
 
 <div id="login"><div class="lg"><div class="logo">V</div><h1>Vidro admin</h1><div class="m">Sign in to manage licenses and support.</div>
@@ -436,10 +490,12 @@ textarea{min-height:56px}
 <section id="v-live" hidden>
 <div class="lc kopen" id="lcwrap" data-pane="list">
 <div class="lcl" id="lclist">
-<div class="lcl-h">Live chat <span style="flex:1"></span><span class="seg"><button data-lf="active" class="on">Active</button><button data-lf="done">Closed</button><button data-lf="all">All</button></span><button class="bt sm ic" data-l="full" id="lcfullb2" title="Full view"><svg class="i"><use href="#i-full"/></svg></button></div>
-<div class="lcl-t"><span class="m" id="lcstat"></span><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button><label class="m" style="display:inline-flex;align-items:center;gap:6px;width:100%;margin-bottom:6px"><input type="checkbox" id="lcon" checked> Live chat open (OFF = customers see "Closed" and cannot write)</label><label class="m" style="display:inline-flex;align-items:center;gap:5px;width:100%">Chats served at once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label></div>
+<div class="lcl-h"><span class="lcl-ti">Support</span><span style="flex:1"></span><button class="bt sm ic" data-l="full" id="lcfullb2" title="Full view"><svg class="i"><use href="#i-full"/></svg></button></div>
+<div class="lcsw"><label class="swt"><input type="checkbox" id="lcon" checked><span class="sw"></span><span class="swl"><b id="lcont">Support is open</b><small id="lconh">Customers can write to you</small></span></label></div>
+<div class="lcl-t"><span class="seg"><button data-lf="active" class="on">Active</button><button data-lf="done">Closed</button><button data-lf="all">All</button></span><span style="flex:1"></span><span class="m" id="lcstat"></span></div>
+<div class="lcl-t2"><label class="m">At once <select id="lcmax"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label><span style="flex:1"></span><button class="bt sm" data-a="alerts">Alerts</button><button class="bt sm bad" data-l="clearall" title="Delete all closed chats">Clear closed</button></div>
 <div class="tl" id="lcl"></div></div>
-<div class="lcmain" id="lcmain"><div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div></div>
+<div class="lcmain" id="lcmain"><div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who write to Support in the app appear here.</span></div></div>
 <div class="lcs" id="lcside"></div>
 </div></section>
 
@@ -489,11 +545,11 @@ textarea{min-height:56px}
 var PW=sessionStorage.getItem("pw")||(function(){try{return localStorage.getItem("pwr")||""}catch(e){return ""}})(),ALL=[],SKEW=0,VIEW="dash",TAB="all",SORT="new",SEL={},DK=null,DINFO=null,ACT=[],DEVLOG=[],FREE=null,TK=[],MS=[],TSEL=null,TF="open",TT="chat",LASTMSG=null,DRAFT={},OPENN=0;
 var PRESETS=[["1 min",1,"minute"],["5 min",5,"minute"],["30 min",30,"minute"],["1 hour",1,"hour"],["6 hours",6,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["90 days",90,"day"],["1 year",365,"day"],["Lifetime",0,"lifetime"]];
 var QUICK=[["1 min test",1,"minute"],["1 hour",1,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["Lifetime",0,"lifetime"]];
-var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["support","Tickets","ticket"],["live","Live chat","chat"],["reset","Phone reset","phone"]];
-var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["support","Tickets","ticket"],["live","Chat","chat"],["more","More","more"]];
+var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["live","Support","chat"],["support","Old tickets","ticket"],["reset","Phone reset","phone"]];
+var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["live","Support","chat"],["support","Old tickets","ticket"],["more","More","more"]];
 var MORE=[["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
 function inMore(v){return v=="more"||MORE.some(function(m){return m[0]==v})}
-var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Tickets",live:"Live chat",reset:"Phone reset"};
+var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Old tickets",live:"Support",reset:"Phone reset"};
 var CATN={device:"Changed or reset phone",key:"Key not working",renew:"Key expired or renew",payment:"Payment or buying a key",other:"Other"};
 var CANNED=[["Phone approved","Your phone is approved. Open Vidro and tap Activate."],["Send screenshot","Please send a screenshot of what you see on the screen."],["Key extended","Your key was extended. Open Vidro so it can refresh."],["Payment info","Thanks! Please send your payment receipt and I will send your key."],["Closing","Thanks for contacting us. Closing this request, write again any time."]];
 
@@ -688,8 +744,9 @@ function lcLoadList(){return api("clist").then(function(d){
  var tot=0;d.chats.forEach(function(c){if(c.status!="done"&&(c.id!=LC.sel||document.hidden))tot+=c.unread});
  if(LC.prevUnread!==null&&tot>LC.prevUnread)ping("New live chat message");LC.prevUnread=tot;
  var u=0;d.chats.forEach(function(c){if(c.status!="done"&&c.unread)u++});LCN=u;drawNav();
- var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);var lo=$("lcon");if(lo&&document.activeElement!==lo)lo.checked=d.lc_on!==false;
+ var sel=$("lcmax");if(sel&&document.activeElement!==sel)sel.value=String(LC.max);var lo=$("lcon");if(lo&&document.activeElement!==lo)lo.checked=d.lc_on!==false;lcSwUi();
  lcList();lcHead()}).catch(function(){})}
+function lcSwUi(){var o=$("lcon");if(!o)return;$("lcont").textContent=o.checked?"Support is open":"Support is closed";$("lconh").textContent=o.checked?"Customers can write to you":"Customers only see Closed"}
 function lcList(){
  var q=lcQueueInfo(),L=LC.list.filter(function(c){var act=c.status!="done";return LC.filter=="all"||(LC.filter=="active"?act:!act)});
  L.sort(function(a,b){var ra=a.status=="wait"?0:a.status=="live"?1:2,rb=b.status=="wait"?0:b.status=="live"?1:2;if(ra!=rb)return ra-rb;if(ra==0)return a.created_at-b.created_at;return b.last_at-a.last_at});
@@ -706,7 +763,7 @@ function lcSelect(id){
  LC.sel=id;LC.msgs=[];LC.seen={};LC.last=0;LC.chat=null;LC.meta={};LC.kd=null;LC.kfor="";LC.photo="";LC.qopen=false;LC.cst="";
  lcBuildFrame();setPane("chat");lcList();lcPull(true)}
 function lcBuildFrame(){
- var c=lcCur();if(!c){$("lcmain").innerHTML='<div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who open Live chat in the app appear here.</span></div>';return}
+ var c=lcCur();if(!c){$("lcmain").innerHTML='<div class="lcempty">Pick a chat on the left.<br><span class="m">Customers who write to Support in the app appear here.</span></div>';return}
  $("lcmain").innerHTML='<div class="lch"><button class="bt ic lcbk" data-l="back" title="Back">'+ic("back")+'</button><span id="lcav">'+lcAv(c)+'</span><div class="lcht"><b id="lcn"></b><small id="lcsub"></small></div><span class="sp" style="flex:1"></span>'
  +'<button class="bt sm" data-l="key" title="Customer and key">'+ic("keys")+'<span class="lbl2">Key</span></button>'
  +'<button class="bt sm" data-l="full" id="lcfullb" title="Full view">'+ic("full")+'<span class="lbl2">'+(LC.full?"Exit full view":"Full view")+"</span></button>"
@@ -833,7 +890,7 @@ document.addEventListener("keydown",function(e){
  if(e.key=="Enter"&&!e.shiftKey&&e.target&&e.target.id=="lci"){e.preventDefault();lcSend()}});
 document.addEventListener("change",function(e){var c=e.target;
  if(c.id=="lcf"){if(c.files&&c.files[0])shrinkPhoto(c.files[0]).then(function(b){LC.photo=b;lcPhotoUi();toast("Photo added - press send")}).catch(function(){toast("Could not read this photo")});c.value="";return}
- if(c.id=="lcon"){api("setsettings",{lc_on:c.checked?1:0}).then(function(){toast(c.checked?"Live chat is OPEN":"Live chat is CLOSED for customers")}).catch(function(x){c.checked=!c.checked;bad(x)});return}
+ if(c.id=="lcon"){lcSwUi();api("setsettings",{lc_on:c.checked?1:0}).then(function(){toast(c.checked?"Support is OPEN":"Support is CLOSED for customers")}).catch(function(x){c.checked=!c.checked;lcSwUi();bad(x)});return}
  if(c.id=="lcmax"){api("setsettings",{lc_max:c.value}).then(function(){toast("Live chats at once: "+c.value);return lcLoadList()}).catch(bad);return}
  if(c.id=="tkmax"){api("setsettings",{tk_max:c.value}).then(function(){toast("Tickets handled at once: "+c.value);return loadTickets()}).catch(bad)}});
 document.addEventListener("click",function(e){var f=e.target.closest&&e.target.closest("[data-lf]");if(f){LC.filter=f.getAttribute("data-lf");lcList()}});
