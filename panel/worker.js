@@ -1253,6 +1253,11 @@ export default {
         }
         return J({ code: parseInt(env.UPDATE_CODE || "0", 10) || 0, name: env.UPDATE_NAME || "", url: env.UPDATE_URL || "", notes: env.UPDATE_NOTES || "", force: env.UPDATE_FORCE === "1", min: parseInt(env.UPDATE_MIN_CODE || "0", 10) || 0 });
       }
+      // Customer support (tickets + live chat) has been removed from the apps. Older app versions that still call it just see "closed".
+      if (req.method === "POST" && (p.startsWith("/api/support") || p.startsWith("/api/chat"))) {
+        if (p === "/api/chat/poll") return J({ ok: true, chat: null, agent_online: false, open: false, messages: [] });
+        return J({ ok: false, code: "off", error: "Support is closed." });
+      }
       if (p.startsWith("/api/support") || p.startsWith("/api/chat") || p.startsWith("/admin/api/")) {
         await ensureSchema(env.DB);
         await sweepSupport(env.DB, false);
@@ -1836,8 +1841,8 @@ textarea{min-height:56px}
 var PW=sessionStorage.getItem("pw")||(function(){try{return localStorage.getItem("pwr")||""}catch(e){return ""}})(),ALL=[],SKEW=0,VIEW="dash",TAB="all",SORT="new",SEL={},DK=null,DINFO=null,ACT=[],DEVLOG=[],FREE=null,TK=[],MS=[],TSEL=null,TF="open",TT="chat",LASTMSG=null,DRAFT={},OPENN=0;
 var PRESETS=[["1 min",1,"minute"],["5 min",5,"minute"],["30 min",30,"minute"],["1 hour",1,"hour"],["6 hours",6,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["90 days",90,"day"],["1 year",365,"day"],["Lifetime",0,"lifetime"]];
 var QUICK=[["1 min test",1,"minute"],["1 hour",1,"hour"],["1 day",1,"day"],["7 days",7,"day"],["30 days",30,"day"],["Lifetime",0,"lifetime"]];
-var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["live","Support","chat"],["support","Old tickets","ticket"],["reset","Phone reset","phone"]];
-var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["live","Support","chat"],["support","Old tickets","ticket"],["more","More","more"]];
+var NAV=[["dash","Dashboard","dash"],["keys","Keys","keys"],["devices","Device log","list"],["free","Free keys","gift"],["new","New key","plus"],["reset","Phone reset","phone"]];
+var TABS=[["dash","Home","dash"],["keys","Keys","keys"],["more","More","more"]];
 var MORE=[["devices","Device log","Who signed in, on which phone and when","list"],["free","Free keys","Ads limit, keys given, Reset ads","gift"],["new","New key","Make one or many keys","plus"],["reset","Phone reset","Authorize a customer's new phone","phone"]];
 function inMore(v){return v=="more"||MORE.some(function(m){return m[0]==v})}
 var TITLES={more:"More",dash:"Dashboard",keys:"Keys",devices:"Device log",free:"Free keys",new:"New key",support:"Old tickets",live:"Support",reset:"Phone reset"};
